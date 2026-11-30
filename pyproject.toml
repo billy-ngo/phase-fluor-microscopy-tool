@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "phase-fluor-microscopy-tool"
+dynamic = ["version"]
+description = "Desktop app that turns Nikon .nd2 phase and fluorescence timelapses into videos, TIFF frames and figure panels"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "billy-ngo" }, { name = "chipashvili" }]
+keywords = ["microscopy", "timelapse", "nd2", "fluorescence", "phase contrast", "video"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Image Processing",
+]
+# Keep in step with requirements.txt (test_core.py checks this).
+dependencies = [
+    "PySide6>=6.5",
+    "nd2>=0.10",
+    "numpy>=1.24",
+    "opencv-python>=4.8",
+    "imageio>=2.34",
+    "imageio-ffmpeg>=0.4",
+    "Pillow>=10.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/billy-ngo/phase-fluor-microscopy-tool"
+Repository = "https://github.com/billy-ngo/phase-fluor-microscopy-tool"
+Issues = "https://github.com/billy-ngo/phase-fluor-microscopy-tool/issues"
+Changelog = "https://github.com/billy-ngo/phase-fluor-microscopy-tool/blob/main/CHANGELOG.md"
+
+# A window application: on Windows the command opens no console window.
+[project.gui-scripts]
+phase-fluor-microscopy-tool = "microscopy_timelapse:main"
+
+[tool.setuptools]
+py-modules = ["microscopy_timelapse"]
+
+# The version is set in one place, microscopy_timelapse.__version__.
+[tool.setuptools.dynamic]
+version = { attr = "microscopy_timelapse.__version__" }

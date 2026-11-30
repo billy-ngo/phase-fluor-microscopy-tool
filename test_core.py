@@ -298,6 +298,221 @@ def test_video_writer():
         except ValueError:
             check(True, "an empty frame list raises")
 
+        # Drawing on each frame after it has been enlarged (High-quality text).
+        originals = [f.copy() for f in frames]
+        for name, factor, size in (("drawn_big.mp4", 4, (124, 180)), ("drawn.mp4", 1, (31, 45))):
+            calls = []
+
+            def mark(frame, i):
+                calls.append((i, frame.shape[:2]))
+                frame[:size[0] // 2] = 255              # top half white
+
+            path = mt.VideoExporter.write(frames, Path(tmp) / name, fps=5, crf=0,
+                                          pixelformat="yuv444p", upscale=factor, overlay=mark)
+            check(calls == [(i, size) for i in range(len(frames))],
+                  f"{name}: called once per frame, on the enlarged frame; got {calls[:2]}")
+            first = imageio.get_reader(str(path)).get_data(0)
+            check(first.shape[:2] == size and first[:size[0] // 2].mean() > 250
+                  and first[size[0] // 2 + 2:].mean() < 200,
+                  f"{name}: what was drawn is in the video")
+        check(all(np.array_equal(a, b) for a, b in zip(frames, originals)),
+              "the frames handed in are left as they were")
+
+
+def test_layouts():
+    rng = np.random.default_rng(11)
+    ph, g, m = (rng.integers(1, 255, (20, 30), dtype=np.uint8) for _ in range(3))
+    grid = mt.Pipeline.compose_frame(ph, g, m)
+    check(np.array_equal(grid, mt.Pipeline._make_grid(ph, g, m)), "the default layout is the 2x2 grid")
+
+    order = list(mt.PANEL_KEYS)
+    all_on, no_mch = mt.ChannelVisibility(), mt.ChannelVisibility(mcherry=False)
+    check(mt.video_panels("grid", order, no_mch) == order,
+          "the grid keeps its four places when a channel is off")
+    check(mt.video_panels("row", order, no_mch) == ["phase", "gfp", "composite"],
+          "a row leaves out the panel of a channel that is off")
+    check(mt.video_panels("column", ["composite", None, "gfp", "phase"], all_on)
+          == ["composite", "gfp", "phase"], "the chosen order is kept; empty places are left out")
+    check(mt.video_panels("row", ["gfp", "mcherry"], mt.ChannelVisibility(gfp=False, mcherry=False)) == [],
+          "nothing is left when every chosen channel is off")
+
+    row = mt.Pipeline.compose_frame(ph, g, m, "additive", "row", ["phase", "gfp", "composite"])
+    check(row.shape == (20, 90, 3), f"three panels in a row, got {row.shape}")
+    check(np.array_equal(row[:, :30], grid[:20, :30]) and np.array_equal(row[:, 30:60], grid[:20, 30:])
+          and np.array_equal(row[:, 60:], grid[20:, 30:]), "row: phase, GFP, merge, each as in the grid")
+    col = mt.Pipeline.compose_frame(ph, g, m, "additive", "column", ["composite", "phase"])
+    check(col.shape == (40, 30, 3) and np.array_equal(col[:20], grid[20:, 30:])
+          and np.array_equal(col[20:], grid[:20, :30]), "column: merge above phase")
+    regrid = mt.Pipeline.compose_frame(ph, g, m, "additive", "grid", ["composite", None, "phase", "gfp"])
+    check(np.array_equal(regrid[:20, :30], grid[20:, 30:]) and not regrid[:20, 30:].any()
+          and np.array_equal(regrid[20:, :30], grid[:20, :30])
+          and np.array_equal(regrid[20:, 30:], grid[:20, 30:]),
+          "grid in a chosen order, with an empty place left black")
+    check(mt.panel_size("row", ["phase", "gfp", "composite"], 20, 90) == (20, 30)
+          and mt.panel_size("column", ["phase", "gfp"], 40, 30) == (20, 30)
+          and mt.panel_size("grid", order, 40, 60) == (20, 30), "panel size from the frame size")
+    for bad in (lambda: mt.panel_boxes("row", [None, None], 20, 30),
+                lambda: mt.video_panels("diagonal", order, all_on)):
+        try:
+            bad()
+            check(False, "no panel, or an unknown layout, should raise")
+        except ValueError:
+            check(True, "no panel, or an unknown layout, raises")
+
+    # Through the pipeline: phase, GFP and merge with mCherry off. The grid has
+    # a black square; the row does not, and its panels are the grid's.
+    data = make_data(n_frames=2, h=120, w=160)
+    luts = dict(phase_lut=mt.ChannelLUT(100, 4000), gfp_lut=mt.ChannelLUT(100, 4000),
+                mcherry_lut=mt.ChannelLUT(100, 4000))
+    common = dict(position=0, bg_roi=None, crop_roi=None, visibility=no_mch,
+                  scale_bar_visible=False, **luts)
+    std = mt.Pipeline.process(data, **common)[0]
+    check(std.shape == (240, 320, 3) and not std[120:, :160].any(), "grid: the mCherry place is black")
+    chosen = ["composite", "phase", "gfp", "mcherry"]
+    lined = mt.Pipeline.process(data, layout="row", panel_order=chosen, **common)[0]
+    check(lined.shape == (120, 480, 3), f"row of three panels, got {lined.shape}")
+    check(np.array_equal(lined[:, :160], std[120:, 160:]) and np.array_equal(lined[:, 160:320], std[:120, :160])
+          and np.array_equal(lined[:, 320:], std[:120, 160:]), "row: merge, phase, GFP in the chosen order")
+    check(all(lined[:, i * 160:(i + 1) * 160].any() for i in range(3)), "no black panel in the row")
+
+    # Each label is drawn in the corner of its own panel, wherever that is.
+    names = {"phase": "Phase", "gfp": "GFP", "mcherry": "mCherry", "composite": "Merge"}
+    labelled = mt.Pipeline.process(data, layout="row", panel_order=chosen,
+                                   channel_labels=names, **common)[0]
+    drawn = (labelled != lined).any(axis=2)
+    widths = []
+    for i in range(3):
+        ys, xs = np.nonzero(drawn[:, i * 160:(i + 1) * 160])
+        check(len(xs) > 0 and xs.min() >= 4 and ys.min() >= 4 and ys.max() < 40,
+              f"panel {i + 1} has its label in its top-left corner")
+        widths.append(int(xs.max()) if len(xs) else 0)
+    check(widths[1] > widths[2], f"'Phase' (second) is wider than 'GFP' (third): {widths}")
+    stacked = mt.Pipeline.process(data, layout="column", panel_order=chosen,
+                                  channel_labels=names, timer_enabled=True, **common)[0]
+    check(stacked.shape == (360, 160, 3), f"column of three panels, got {stacked.shape}")
+
+
+def test_text_at_video_resolution():
+    r = mt.resolve_text_upscale
+    check(r(1, 200, 200) == 6, f"a 200 px frame is enlarged 6x to reach 1080 px, got {r(1, 200, 200)}")
+    check(r(1, 1080, 1080) == 1 and r(1, 2048, 2048) == 1, "a frame that is tall enough is not enlarged")
+    check(r(8, 200, 200) == 8, "a larger Size setting is kept")
+    check(r(0, 94, 94) == 12, f"more than the automatic Size when the text needs it, got {r(0, 94, 94)}")
+    check(r(1, 100, 600) == 4 and r(1, 600, 100) == 2,
+          f"a wide frame stops at 1920 px wide, a tall one at 1080 px tall; got {r(1, 100, 600)}, {r(1, 600, 100)}")
+    check(r(1, 512, 2048) == 1, "a frame that is already 1920 px wide is not enlarged")
+    check(all(h * r(1, h, h) >= mt.TEXT_MIN_HEIGHT for h in range(40, 1081, 13)),
+          "every square frame from 40 px up reaches the minimum height")
+    check(all(h * r(1, h, w) >= mt.TEXT_MIN_HEIGHT or w * r(1, h, w) >= mt.TEXT_MIN_WIDTH
+              for h in range(60, 1200, 97) for w in range(60, 2400, 131)),
+          "every frame from 60 px up fills a full-HD screen in one direction")
+
+    # The bar keeps its length in image pixels and lies on whole image pixels.
+    for s in (1, 3, 6):
+        frame = np.zeros((200 * s, 300 * s, 3), np.uint8)
+        mt.Pipeline._draw_scale_bar(frame, 0.5, 20.0, "bottom_right",
+                                    x_offset=20, y_offset=20, scale=s)
+        white = np.all(frame == 255, axis=2)
+        rows = white.sum(axis=1)
+        bar_rows = np.flatnonzero(rows == rows.max())
+        cols = np.flatnonzero(white[bar_rows[0]])
+        check(int(rows.max()) == 40 * s and len(bar_rows) == 3 * s,
+              f"{s}x: bar is {40 * s} x {3 * s} px, drew {int(rows.max())} x {len(bar_rows)}")
+        check(cols[0] == (300 - 20 - 40) * s and cols[-1] == (300 - 20) * s - 1,
+              f"{s}x: bar spans image pixels 240 to 279, got {cols[0] / s:g} to {(cols[-1] + 1) / s - 1:g}")
+    small = np.zeros((300, 150, 3), np.uint8)
+    mt.Pipeline._draw_scale_bar(small, 0.1, 10.0, scale=3)       # 100 px bar, 50 px frame
+    check(not small.any(), "a bar longer than the image is left out at any enlargement")
+
+    data = make_data(n_frames=3, h=60, w=80)
+    luts = dict(phase_lut=mt.ChannelLUT(100, 4000), gfp_lut=mt.ChannelLUT(100, 4000),
+                mcherry_lut=mt.ChannelLUT(100, 4000))
+    look = dict(scale_bar_um=10.0, timer_enabled=True, timer_format="frame",
+                channel_labels={"phase": "Phase", "gfp": "GFP", "mcherry": "mCherry",
+                                "composite": "Merge"})
+    common = dict(position=0, bg_roi=None, crop_roi=None, visibility=mt.ChannelVisibility(), **luts)
+    plain = mt.Pipeline.process(data, **common, **look)
+    bare = mt.Pipeline.process(data, overlays=False, **common, **look)
+    nothing = mt.Pipeline.process(data, scale_bar_visible=False, **common)
+    check(all(np.array_equal(a, b) for a, b in zip(bare, nothing)),
+          "overlays=False gives the frames without labels, bar and timer")
+    again = bare[1].copy()
+    mt.Pipeline.draw_overlays(again, 1, data.um_per_px, **look)
+    check(np.array_equal(again, plain[1]), "drawing them afterwards gives the same frame")
+
+    h, w = bare[1].shape[:2]
+    on_small = (plain[1] != bare[1]).any(axis=2)
+    near = on_small.copy()                       # within 2 image pixels of the small text
+    for dy in range(-2, 3):
+        for dx in range(-2, 3):
+            near |= np.roll(np.roll(on_small, dy, axis=0), dx, axis=1)
+    for s in (2, 5):
+        big = np.repeat(np.repeat(bare[1], s, axis=0), s, axis=1)
+        sharp = big.copy()
+        mt.Pipeline.draw_overlays(sharp, 1, data.um_per_px, scale=s, **look)
+        touched = (sharp != big).any(axis=2).reshape(h, s, w, s).any(axis=(1, 3))
+        check(not (touched & ~near).any(),
+              f"{s}x: everything is drawn where it is on the small frame; the image is untouched")
+        check(touched.sum() > 0.5 * on_small.sum(), f"{s}x: labels, bar and timer are all there")
+        enlarged = np.repeat(np.repeat(plain[1], s, axis=0), s, axis=1)
+        blocky = (enlarged.reshape(h, s, w, s, 3) == enlarged.reshape(h, s, w, s, 3)[:, :1, :, :1]).all()
+        fine = (sharp.reshape(h, s, w, s, 3) == sharp.reshape(h, s, w, s, 3)[:, :1, :, :1]).all()
+        check(blocky and not fine, f"{s}x: the text has detail finer than an image pixel")
+
+
+def test_text_drawing_equals_whole_frame_drawing():
+    """_put_text_pil() hands Pillow only the part of the frame around the text.
+    The result must be what drawing on the whole frame gives."""
+    from PIL import Image, ImageDraw
+
+    def whole_frame(frame, text, x, y, font_size, bg_alpha, pad):
+        font = mt._get_pil_font(font_size)
+        tw, th = mt._text_size_pil(text, font_size)
+        img = Image.fromarray(frame)
+        if bg_alpha > 0.0:
+            x1, y1 = max(0, x - pad), max(0, y - pad)
+            x2, y2 = min(img.width, x + tw + pad), min(img.height, y + th + pad)
+            if x2 > x1 and y2 > y1:
+                overlay = Image.new("RGB", img.size, (0, 0, 0))
+                mask = Image.new("L", img.size, 0)
+                ImageDraw.Draw(mask).rectangle((x1, y1, x2, y2), fill=int(bg_alpha * 255))
+                img = Image.composite(overlay, img, mask)
+        mt._draw_text_at(ImageDraw.Draw(img), x, y, text, font, (255, 255, 255))
+        frame[:] = np.asarray(img)
+
+    base = np.random.default_rng(3).integers(0, 255, (90, 140, 3), dtype=np.uint8)
+    for text, x, y, size, alpha, pad in (
+            ("Phase", 8, 8, 14, 0.55, 3),
+            ("t = 12.5 min", 96, 74, 14, 0.6, 3),       # runs off the right and bottom
+            ("GFP", -6, -5, 20, 0.6, 9),                # starts outside the frame
+            ("10 µm", 30, 40, 28, 0.0, 3),              # no box
+            ("gjpqy", 20, 20, 42, 0.55, 12),            # large, with descenders
+            ("Merge", 200, 10, 14, 0.5, 3)):            # entirely outside
+        got, want = base.copy(), base.copy()
+        mt._put_text_pil(got, text, x, y, size, bg_alpha=alpha, pad=pad)
+        whole_frame(want, text, x, y, size, alpha, pad)
+        check(np.array_equal(got, want), f"{text!r} at ({x}, {y}), size {size}")
+
+
+def test_packaging():
+    here = Path(__file__).resolve().parent
+    pyproject, reqs = here / "pyproject.toml", here / "requirements.txt"
+    try:
+        import tomllib                                   # Python 3.11 and later
+    except ImportError:
+        return
+    if not (pyproject.is_file() and reqs.is_file()):
+        return
+    project = tomllib.loads(pyproject.read_text(encoding="utf-8"))["project"]
+    listed = sorted(line.strip() for line in reqs.read_text(encoding="utf-8").splitlines()
+                    if line.strip() and not line.lstrip().startswith("#"))
+    check(sorted(project["dependencies"]) == listed,
+          "pyproject.toml and requirements.txt name the same packages")
+    check("version" in project.get("dynamic", []) and "version" not in project,
+          "the package version is read from microscopy_timelapse.__version__")
+    check(list(project["gui-scripts"].values()) == ["microscopy_timelapse:main"],
+          "the installed command starts main()")
+
 
 def test_version():
     import re

@@ -22,7 +22,7 @@ from __future__ import annotations
 # The one place the version is set. It is shown in the window title, printed
 # by --version and written to every settings file. CHANGELOG.md lists what
 # changed in each version.
-__version__ = "1.0"
+__version__ = "1.1"
 APP_NAME = "Microscopy Timelapse Processor"
 
 import math
@@ -32,13 +32,28 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-# Started by double-click on Windows (pythonw.exe) there is no console, so an
-# error at start-up or inside a button's action would vanish. Send it to
-# launch-log.txt next to this file instead.
+
+def launch_log_path() -> Path:
+    """Where start-up errors are written when there is no console.
+
+    In a downloaded folder (the launchers sit next to this file) that is
+    launch-log.txt in the folder. Installed with pip, this file is inside
+    Python's site-packages, so the log goes to the user's home folder.
+    """
+    here = Path(__file__).resolve().parent
+    if (here / "Launch.bat").is_file() or (here / "Launch.command").is_file():
+        return here / "launch-log.txt"
+    return Path.home() / ".microscopy_timelapse" / "launch-log.txt"
+
+
+# Started by double-click on Windows (pythonw.exe), or through the command pip
+# installs, there is no console, so an error at start-up or inside a button's
+# action would vanish. Send it to the launch log instead.
 if sys.stderr is None or sys.stdout is None:
     try:
-        _log = open(Path(__file__).resolve().with_name("launch-log.txt"), "a",
-                    encoding="utf-8", buffering=1)
+        _log_file = launch_log_path()
+        _log_file.parent.mkdir(parents=True, exist_ok=True)
+        _log = open(_log_file, "a", encoding="utf-8", buffering=1)
         sys.stderr = sys.stderr or _log
         sys.stdout = sys.stdout or _log
     except OSError:
@@ -202,23 +217,37 @@ def _put_text_pil(
     font_size: int,
     color: tuple = (255, 255, 255),
     bg_alpha: float = 0.0,
+    pad: int = 3,
 ) -> None:
-    """Draw Unicode text at pixel position (x, y) top-left, in-place on frame."""
+    """Draw Unicode text at pixel position (x, y) top-left, in-place on frame.
+
+    `bg_alpha` > 0 darkens a box behind the text that reaches `pad` pixels
+    beyond it on every side.
+    """
     from PIL import Image, ImageDraw
     font = _get_pil_font(font_size)
     tw, th = _text_size_pil(text, font_size)
-    img = Image.fromarray(frame)
+    fh, fw = frame.shape[:2]
+    # Only the part of the frame the text and its box touch goes through
+    # Pillow; converting the whole frame for every label is slow on large
+    # frames. The margin is wider than the box, so the result is the same.
+    margin = pad + 2
+    rx1 = max(0, x - margin); ry1 = max(0, y - margin)
+    rx2 = min(fw, x + tw + margin); ry2 = min(fh, y + th + margin)
+    if rx2 <= rx1 or ry2 <= ry1:
+        return
+    img = Image.fromarray(np.ascontiguousarray(frame[ry1:ry2, rx1:rx2]))
     if bg_alpha > 0.0:
-        pad = 3
         x1 = max(0, x - pad); y1 = max(0, y - pad)
-        x2 = min(img.width, x + tw + pad); y2 = min(img.height, y + th + pad)
+        x2 = min(fw, x + tw + pad); y2 = min(fh, y + th + pad)
         if x2 > x1 and y2 > y1:
             overlay = Image.new("RGB", img.size, (0, 0, 0))
             mask = Image.new("L", img.size, 0)
-            ImageDraw.Draw(mask).rectangle((x1, y1, x2, y2), fill=int(bg_alpha * 255))
+            ImageDraw.Draw(mask).rectangle(
+                (x1 - rx1, y1 - ry1, x2 - rx1, y2 - ry1), fill=int(bg_alpha * 255))
             img = Image.composite(overlay, img, mask)
-    _draw_text_at(ImageDraw.Draw(img), x, y, text, font, color)
-    frame[:] = np.asarray(img)
+    _draw_text_at(ImageDraw.Draw(img), x - rx1, y - ry1, text, font, color)
+    frame[ry1:ry2, rx1:rx2] = np.asarray(img)
 
 
 # ===========================================================================
@@ -1348,6 +1377,64 @@ def merge_channels(
     return rgb
 
 
+# The panels a video frame can contain, and the ways to arrange them.
+PANEL_KEYS: tuple[str, ...] = ("phase", "gfp", "mcherry", "composite")
+PANEL_CHOICES: list[tuple[str, Optional[str]]] = [
+    ("—", None), ("Phase", "phase"), ("GFP", "gfp"), ("mCherry", "mcherry"),
+    ("Merge", "composite"),
+]
+VIDEO_LAYOUTS: list[tuple[str, str]] = [
+    ("2×2 grid", "grid"), ("Row (side by side)", "row"), ("Column (stacked)", "column"),
+]
+
+
+def video_panels(layout: str, order, visibility: "ChannelVisibility") -> list[Optional[str]]:
+    """The panels of a video frame, in the order they are placed.
+
+    `order` lists panel keys (see PANEL_KEYS); None is an empty place.
+    grid:        always four places, filled left to right, top to bottom. An
+                 empty place, or the panel of a channel that is switched off,
+                 is black.
+    row, column: only what is shown, so no black panel: empty places and the
+                 panels of channels that are switched off are left out.
+    """
+    order = list(order)
+    if layout == "grid":
+        return (order + [None] * 4)[:4]
+    if layout not in ("row", "column"):
+        raise ValueError(f"unknown layout {layout!r}")
+    shown = {"phase": visibility.phase, "gfp": visibility.gfp,
+             "mcherry": visibility.mcherry, "composite": True}
+    return [k for k in order if k and shown[k]]
+
+
+def panel_boxes(layout: str, panels, ph: int, pw: int
+                ) -> tuple[int, int, list[tuple[str, int, int]]]:
+    """Frame size and the top-left corner of every panel, for panels of
+    ph × pw pixels: (frame_h, frame_w, [(key, y, x), ...])."""
+    if layout == "grid":
+        cells = (list(panels) + [None] * 4)[:4]
+        return 2 * ph, 2 * pw, [(k, (i // 2) * ph, (i % 2) * pw)
+                                for i, k in enumerate(cells) if k]
+    shown = [k for k in panels if k]
+    if not shown:
+        raise ValueError("No panel is shown: tick a channel or choose a panel "
+                         "under Export → Video Layout.")
+    if layout == "row":
+        return ph, len(shown) * pw, [(k, 0, i * pw) for i, k in enumerate(shown)]
+    if layout == "column":
+        return len(shown) * ph, pw, [(k, i * ph, 0) for i, k in enumerate(shown)]
+    raise ValueError(f"unknown layout {layout!r}")
+
+
+def panel_size(layout: str, panels, frame_h: int, frame_w: int) -> tuple[int, int]:
+    """(height, width) of one panel in a frame made by panel_boxes()."""
+    if layout == "grid":
+        return frame_h // 2, frame_w // 2
+    n = max(1, len([k for k in panels if k]))
+    return (frame_h, frame_w // n) if layout == "row" else (frame_h // n, frame_w)
+
+
 class Pipeline:
     """Build per-timepoint 2x2 grid frames with scale bar.
 
@@ -1393,15 +1480,40 @@ class Pipeline:
         frame_end: Optional[int] = None,
         progress: Optional[callable] = None,
         merge_mode: str = "additive",         # see MERGE_MODES
+        layout: str = "grid",                 # see VIDEO_LAYOUTS
+        panel_order=None,                     # panel keys in order; None = PANEL_KEYS
+        overlays: bool = True,
     ) -> list[np.ndarray]:
-        """Render the timelapse to a list of (2H, 2W, 3) uint8 frames.
+        """Render the timelapse to a list of uint8 RGB frames: (2H, 2W, 3) for
+        the 2×2 grid, or the chosen panels in a row or a column.
 
         Per-frame LUT lists (`*_luts`) take priority over the single-LUT args
         (`*_lut`). Pass a list of length T to vary the LUT across timepoints
         (Smart or Manual per-frame mode); pass a single LUT (or None for auto)
         for Stack mode.
+
+        `overlays=False` leaves out the labels, scale bar and timer, for a
+        caller that draws them itself with draw_overlays() after enlarging
+        the frames.
         """
         T = data.n_frames
+        panels = video_panels(layout, PANEL_KEYS if panel_order is None else panel_order,
+                              visibility)
+        overlay_opts = dict(
+            layout=layout, panels=panels,
+            scale_bar_visible=scale_bar_visible, scale_bar_um=scale_bar_um,
+            scale_bar_position=scale_bar_position,
+            scale_bar_x_offset=scale_bar_x_offset, scale_bar_y_offset=scale_bar_y_offset,
+            scale_bar_text_center=scale_bar_text_center,
+            scale_bar_text_above=scale_bar_text_above,
+            timer_enabled=timer_enabled, timer_format=timer_format,
+            timer_interval_s=timer_interval_s, timer_t0=timer_t0,
+            timer_times_s=timer_times_s, timer_position=timer_position,
+            timer_x_offset=timer_x_offset, timer_y_offset=timer_y_offset,
+            timer_decimals=timer_decimals,
+            channel_labels=channel_labels, channel_label_position=channel_label_position,
+            label_x_offset=label_x_offset, label_y_offset=label_y_offset,
+        )
 
         # Slice to the requested frame range FIRST so that background
         # subtraction and LUT auto-normalisation are computed only from
@@ -1445,28 +1557,106 @@ class Pipeline:
                 ph = ph[cy:cy + ch, cx:cx + cw]
                 gp = gp[cy:cy + ch, cx:cx + cw]
                 mc = mc[cy:cy + ch, cx:cx + cw]
-            grid = Pipeline._make_grid(ph, gp, mc, merge_mode)
-            if channel_labels:
-                Pipeline._draw_channel_labels(
-                    grid, channel_labels, channel_label_position,
-                    x_offset=label_x_offset, y_offset=label_y_offset,
-                )
-            if scale_bar_visible and um_per_px:
-                Pipeline._draw_scale_bar(
-                    grid, um_per_px, scale_bar_um, scale_bar_position,
-                    x_offset=scale_bar_x_offset, y_offset=scale_bar_y_offset,
-                    text_center=scale_bar_text_center, text_above=scale_bar_text_above,
-                )
-            if timer_enabled:
-                Pipeline._draw_timer(
-                    grid, t_abs, timer_format, timer_interval_s, timer_position,
-                    x_offset=timer_x_offset, y_offset=timer_y_offset,
-                    decimals=timer_decimals, t0=timer_t0, times_s=timer_times_s,
-                )
+            grid = Pipeline.compose_frame(ph, gp, mc, merge_mode, layout, panels)
+            if overlays:
+                Pipeline.draw_overlays(grid, t_abs, um_per_px, **overlay_opts)
             frames.append(grid)
             if progress is not None:
                 progress(i + 1, n_export)
         return frames
+
+    @staticmethod
+    def compose_frame(
+        phase: np.ndarray, gfp: np.ndarray, mch: np.ndarray,
+        merge_mode: str = "additive", layout: str = "grid", panels=PANEL_KEYS,
+    ) -> np.ndarray:
+        """Place the panels of one timepoint in a frame (see panel_boxes).
+
+        The pseudocolours are those of _make_grid(), and the default layout
+        and panels give the same frame as _make_grid().
+        """
+        h, w = phase.shape
+        frame_h, frame_w, boxes = panel_boxes(layout, panels, h, w)
+        frame = np.zeros((frame_h, frame_w, 3), dtype=np.uint8)
+        merged = None
+        for key, y, x in boxes:
+            cell = frame[y:y + h, x:x + w]
+            if key == "phase":
+                cell[...] = phase[..., None]
+            elif key == "gfp":
+                cell[..., 1] = gfp
+            elif key == "mcherry":
+                cell[..., 0] = mch
+            elif key == "composite":
+                if merged is None:
+                    merged = merge_channels(phase, gfp, mch, merge_mode)
+                cell[...] = merged
+            else:
+                raise ValueError(f"unknown panel {key!r}")
+        return frame
+
+    @staticmethod
+    def draw_overlays(
+        frame: np.ndarray, t: int, um_per_px: Optional[float], *,
+        scale: int = 1,
+        layout: str = "grid",
+        panels=PANEL_KEYS,
+        scale_bar_visible: bool = True,
+        scale_bar_um: float = 10.0,
+        scale_bar_position: str = "bottom_right",
+        scale_bar_x_offset: int = 20,
+        scale_bar_y_offset: int = 20,
+        scale_bar_text_center: bool = True,
+        scale_bar_text_above: bool = True,
+        timer_enabled: bool = False,
+        timer_format: str = "frame",
+        timer_interval_s: float = 60.0,
+        timer_t0: int = 0,
+        timer_times_s: Optional[np.ndarray] = None,
+        timer_position: str = "top_left",
+        timer_x_offset: int = 20,
+        timer_y_offset: int = 20,
+        timer_decimals: int = 0,
+        channel_labels: Optional[dict] = None,
+        channel_label_position: str = "top_left",
+        label_x_offset: int = 8,
+        label_y_offset: int = 8,
+    ) -> None:
+        """Draw the channel labels, scale bar and timer of timepoint `t` on a
+        frame made by compose_frame(), in place.
+
+        `scale`: the frame has been enlarged by this whole factor (each image
+        pixel is a scale × scale block). Everything is then drawn `scale`
+        times larger, at the frame's own resolution: the layout is the same
+        as on the frame before enlargement, and the text is that much finer.
+        Offsets are always in image pixels.
+        """
+        s = max(1, int(scale))
+        ph, pw = panel_size(layout, panels, frame.shape[0] // s, frame.shape[1] // s)
+        # Text and bar are sized from the height of two panels in every
+        # layout, which on the 2×2 grid is the frame height.
+        ref_h = 2 * ph
+        if channel_labels:
+            _fh, _fw, boxes = panel_boxes(layout, panels, ph, pw)
+            Pipeline._draw_channel_labels(
+                frame, channel_labels, channel_label_position,
+                x_offset=label_x_offset, y_offset=label_y_offset,
+                scale=s, boxes=boxes, panel_hw=(ph, pw),
+            )
+        if scale_bar_visible and um_per_px:
+            Pipeline._draw_scale_bar(
+                frame, um_per_px, scale_bar_um, scale_bar_position,
+                x_offset=scale_bar_x_offset, y_offset=scale_bar_y_offset,
+                text_center=scale_bar_text_center, text_above=scale_bar_text_above,
+                scale=s, ref_h=ref_h,
+            )
+        if timer_enabled:
+            Pipeline._draw_timer(
+                frame, t, timer_format, timer_interval_s, timer_position,
+                x_offset=timer_x_offset, y_offset=timer_y_offset,
+                decimals=timer_decimals, t0=timer_t0, times_s=timer_times_s,
+                scale=s, ref_h=ref_h,
+            )
 
     @staticmethod
     def _apply_luts(
@@ -1526,17 +1716,29 @@ class Pipeline:
         y_offset: int = 20,
         text_center: bool = True,
         text_above: bool = True,
+        scale: int = 1,
+        ref_h: Optional[int] = None,
     ) -> None:
+        """Draw the bar and its label on `frame`, in place.
+
+        `scale`: the frame was enlarged by this whole factor; the bar keeps
+        its length in image pixels and everything is drawn that much larger
+        (see draw_overlays). `ref_h`: height in image pixels that sets the
+        text size and bar thickness; the frame's own height when None.
+        """
+        s = max(1, int(scale))
         h, w = frame.shape[:2]
-        length_px = max(2, int(round(length_um / um_per_px)))
+        length_px = max(2, int(round(length_um / um_per_px))) * s
         if length_px > w:
             # The bar does not fit. A shortened bar would still carry the full
             # length in its label, so draw nothing; the export actions check
             # this first and tell the user.
             return
-        thickness = max(3, h // 250)
-        gap = 4 + thickness // 2     # clear space between the label and the bar
-        font_size = max(14, h // 50)
+        size_h = (h // s) if ref_h is None else ref_h
+        thickness = max(3, size_h // 250) * s
+        gap = (4 + max(3, size_h // 250) // 2) * s   # clear space between label and bar
+        font_size = max(14, size_h // 50) * s
+        x_offset, y_offset = x_offset * s, y_offset * s
         label = f"{length_um:g} {_micrometre(font_size)}"
         tw, th = _text_size_pil(label, font_size)
 
@@ -1621,22 +1823,27 @@ class Pipeline:
         decimals: int = 0,
         t0: int = 0,
         times_s: Optional[np.ndarray] = None,
+        scale: int = 1,
+        ref_h: Optional[int] = None,
     ) -> None:
         """Draw a timestamp on frame `t` (0-based absolute index).
 
         fmt: "frame" | "seconds" | "minutes" | "hms"
-        x_offset / y_offset: pixels from the chosen corner edge.
+        x_offset / y_offset: image pixels from the chosen corner edge.
         t0: frame index treated as time zero.
+        scale, ref_h: as for _draw_scale_bar.
         """
+        s = max(1, int(scale))
         label = Pipeline._format_time(t, fmt, interval_s, decimals, t0, times_s)
         fh, fw = frame.shape[:2]
-        font_size = max(14, fh // 50)
+        font_size = max(14, ((fh // s) if ref_h is None else ref_h) // 50) * s
         tw, th = _text_size_pil(label, font_size)
+        x_offset, y_offset = x_offset * s, y_offset * s
 
         tx = (fw - x_offset - tw) if "right" in position else x_offset
         ty = (fh - y_offset - th) if "bottom" in position else y_offset
 
-        _put_text_pil(frame, label, tx, ty, font_size, bg_alpha=0.6)
+        _put_text_pil(frame, label, tx, ty, font_size, bg_alpha=0.6, pad=3 * s)
 
     @staticmethod
     def _draw_channel_labels(
@@ -1645,25 +1852,35 @@ class Pipeline:
         position: str = "top_left",
         x_offset: int = 8,
         y_offset: int = 8,
+        scale: int = 1,
+        boxes=None,
+        panel_hw: Optional[tuple[int, int]] = None,
     ) -> None:
-        """Overlay a text label in a corner of each 2×2 panel."""
-        gh, gw = grid.shape[:2]
-        ph, pw = gh // 2, gw // 2
-        font_size = max(14, ph // 25)
-        panel_origins = {
-            "phase":     (0,  0),
-            "gfp":       (0,  pw),
-            "mcherry":   (ph, 0),
-            "composite": (ph, pw),
-        }
-        for key, (oy, ox) in panel_origins.items():
+        """Overlay a text label in a corner of each panel.
+
+        `boxes`, `panel_hw`: the panels' corners [(key, y, x), ...] and size
+        (height, width), in image pixels, as given by panel_boxes(); the 2×2
+        grid when None. `scale`: as for _draw_scale_bar.
+        """
+        s = max(1, int(scale))
+        if boxes is None or panel_hw is None:
+            ph, pw = grid.shape[0] // s // 2, grid.shape[1] // s // 2
+            boxes = [("phase", 0, 0), ("gfp", 0, pw), ("mcherry", ph, 0),
+                     ("composite", ph, pw)]
+        else:
+            ph, pw = panel_hw
+        font_size = max(14, ph // 25) * s
+        x_offset, y_offset = x_offset * s, y_offset * s
+        ph, pw = ph * s, pw * s
+        for key, oy, ox in boxes:
             text = labels.get(key, "")
             if not text:
                 continue
+            oy, ox = oy * s, ox * s
             tw, th = _text_size_pil(text, font_size)
             tx = (ox + pw - tw - x_offset) if "right" in position else (ox + x_offset)
             ty = (oy + ph - th - y_offset) if "bottom" in position else (oy + y_offset)
-            _put_text_pil(grid, text, tx, ty, font_size, bg_alpha=0.55)
+            _put_text_pil(grid, text, tx, ty, font_size, bg_alpha=0.55, pad=3 * s)
 
 
 # ===========================================================================
@@ -1681,9 +1898,12 @@ class VideoExporter:
         pixelformat: str = "yuv444p",
         progress: Optional[callable] = None,
         upscale: int = 1,
+        overlay: Optional[callable] = None,
     ) -> Path:
         """`upscale`: whole-number nearest-neighbour enlargement (0 = auto, see
-        resolve_upscale). 4:2:0 needs even sizes, so odd frames get a 1 px edge."""
+        resolve_upscale). 4:2:0 needs even sizes, so odd frames get a 1 px edge.
+        `overlay(frame, i)`: called for every enlarged frame just before it is
+        encoded, to draw on it in place (text at the video's own resolution)."""
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         if not frames:
@@ -1693,15 +1913,27 @@ class VideoExporter:
         if out_path.is_file():
             out_path.unlink()
         f = resolve_upscale(upscale, frames[0].shape[0], frames[0].shape[1])
-        if f > 1:
-            frames = [np.repeat(np.repeat(fr, f, axis=0), f, axis=1) for fr in frames]
+        out_h, out_w = frames[0].shape[0] * f, frames[0].shape[1] * f
+        pad_h = pad_w = 0
         if pixelformat.startswith("yuv420"):
-            h, w = frames[0].shape[:2]
-            if h % 2 or w % 2:
-                frames = [np.pad(fr, ((0, h % 2), (0, w % 2), (0, 0)), mode="edge")
-                          for fr in frames]
+            pad_h, pad_w = out_h % 2, out_w % 2
+
+        def prepared(i: int) -> np.ndarray:
+            # One frame at a time: holding every enlarged frame at once can
+            # take several gigabytes.
+            fr = frames[i]
+            if f > 1:
+                fr = np.repeat(np.repeat(fr, f, axis=0), f, axis=1)
+            if overlay is not None:
+                if f == 1:
+                    fr = fr.copy()
+                overlay(fr, i)
+            if pad_h or pad_w:
+                fr = np.pad(fr, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+            return fr
+
         params = ["-crf", str(crf), "-preset", "slow"]
-        if frames[0].shape[0] > 576:
+        if out_h + pad_h > 576:
             # ffmpeg converts RGB to YUV with the BT.601 matrix and writes no
             # colour tags, but players read untagged video taller than 576 px
             # as BT.709, which shifts the colours (green about 15 % dimmer).
@@ -1716,8 +1948,8 @@ class VideoExporter:
             output_params=params,
         )
         try:
-            for i, frame in enumerate(frames):
-                writer.append_data(frame)
+            for i in range(len(frames)):
+                writer.append_data(prepared(i))
                 if progress is not None:
                     progress(i + 1, len(frames))
         finally:
@@ -1750,6 +1982,27 @@ def resolve_upscale(factor: int, h: int, w: int) -> int:
         return int(factor)
     f = max(1, math.ceil(720 / max(1, h)))
     return max(1, min(f, 16, 3840 // max(1, w), 2160 // max(1, h) or 1))
+
+
+# With High-quality text the video is enlarged until it fills a full-HD screen
+# in one direction (this tall, or this wide), and the labels are drawn at that
+# size. A player then never has to enlarge the video, which is what makes text
+# blocky, and the text is equally fine for a small crop and the whole field.
+TEXT_MIN_HEIGHT = 1080
+TEXT_MIN_WIDTH = 1920
+
+
+def resolve_text_upscale(factor: int, h: int, w: int) -> int:
+    """Whole-number enlargement of an h × w frame for High-quality text.
+
+    At least what the Size setting `factor` asks for (see resolve_upscale),
+    and enough to reach TEXT_MIN_HEIGHT or TEXT_MIN_WIDTH, whichever comes
+    first, though never past 3840 × 2160 on account of the text alone.
+    """
+    base = resolve_upscale(factor, h, w)
+    want = min(math.ceil(TEXT_MIN_HEIGHT / max(1, h)), math.ceil(TEXT_MIN_WIDTH / max(1, w)))
+    limit = max(1, min(32, 3840 // max(1, w), 2160 // max(1, h)))
+    return max(base, min(want, limit))
 
 
 def _make_video_scale_combo(default: int = 1) -> QComboBox:
@@ -2742,6 +2995,8 @@ class ROIView(QGraphicsView):
         # "Preview export" shows a crop; boxes are always clamped to this one.
         self._full_w = 1
         self._full_h = 1
+        # Size of the shown picture in scene units (image pixels).
+        self._shown_size = QSize(0, 0)
         self._roi_before_press: Optional[tuple] = None
 
     # ---- public API -------------------------------------------------------
@@ -2763,7 +3018,8 @@ class ROIView(QGraphicsView):
         self._update_roi_visibility()
 
     def show_grid(self, grid_rgb: np.ndarray, img_wh: tuple[int, int],
-                  full_wh: Optional[tuple[int, int]] = None) -> None:
+                  full_wh: Optional[tuple[int, int]] = None,
+                  pixel_scale: int = 1) -> None:
         """Set/replace the pixmap.
 
         grid_rgb: (H_g, W_g, 3) uint8 — pre-rendered 2x2 grid (possibly cropped
@@ -2773,12 +3029,24 @@ class ROIView(QGraphicsView):
         coords back to image coords for ROI drawing.
         full_wh: (width, height) of the whole image, when it differs from
         img_wh (preview of a crop).
+        pixel_scale: grid_rgb was enlarged by this whole factor (the preview of
+        an export with High-quality text). It is shown in the same place and
+        at the same size as the frame before enlargement, so one unit of the
+        scene stays one image pixel.
         """
         pix = self._pixmap_from_array(grid_rgb)
-        old_size = self._pixmap_item.pixmap().size() if self._pixmap_item is not None else None
+        s = max(1, int(pixel_scale))
+        new_size = QSize(pix.width() // s, pix.height() // s)
+        old_size = self._shown_size if self._pixmap_item is not None else None
         self._scene.clear()
         self._pixmap_item = self._scene.addPixmap(pix)
-        self._scene.setSceneRect(QRectF(0, 0, pix.width(), pix.height()))
+        if s > 1:
+            self._pixmap_item.setScale(1.0 / s)
+            # Shown smaller than its own pixels, fine text needs smoothing.
+            self._pixmap_item.setTransformationMode(
+                Qt.TransformationMode.SmoothTransformation)
+        self._shown_size = new_size
+        self._scene.setSceneRect(QRectF(0, 0, new_size.width(), new_size.height()))
         self._bg_rect_item = None
         self._crop_rect_item = None
         self._img_w, self._img_h = img_wh
@@ -2791,7 +3059,7 @@ class ROIView(QGraphicsView):
                 self._crop_rect_item = self._make_roi_item(self._crop_roi, "crop")
         # A zoom or pan set on an image of another size (before a crop was
         # previewed or removed) no longer frames anything sensible: re-fit.
-        if old_size is not None and old_size != pix.size():
+        if old_size is not None and old_size != new_size:
             self._user_zoom = False
         if not self._user_zoom:
             self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
@@ -3406,6 +3674,9 @@ class MetadataExporter:
             "crf": crf,
             "pixel_format": pxfmt,
             "video_size": mw.vscale_combo.currentText(),
+            "high_quality_text": mw.sharp_text_cb.isChecked(),
+            "layout": mw.video_layout_combo.currentData(),
+            "panel_order": [cb.currentData() for cb in mw.panel_combos],
             "theme": mw.theme_combo.currentData(),
         }
 
@@ -3622,6 +3893,15 @@ class MetadataExporter:
             i = mw.vscale_combo.findText(ex.get("video_size", ""))
             if i >= 0:
                 mw.vscale_combo.setCurrentIndex(i)
+            # Added in version 1.1; a file from before was made with the grid,
+            # the standard order and text enlarged with the image.
+            mw.sharp_text_cb.setChecked(bool(ex.get("high_quality_text", False)))
+            combo(mw.video_layout_combo, ex.get("layout") or "grid")
+            order = list(ex.get("panel_order") or PANEL_KEYS)
+            keys = [k for _l, k in PANEL_CHOICES]
+            for i, cb in enumerate(mw.panel_combos):
+                key = order[i] if i < len(order) else None
+                cb.setCurrentIndex(keys.index(key) if key in keys else 0)
             # What an example-set export recorded, else the options as saved.
             exs = {**(meta.get("example_options") or {}), **(meta.get("example_set") or {})}
             if "tiff_dpi" in exs:
@@ -4290,6 +4570,18 @@ class MainWindow(QMainWindow):
         video_row.addWidget(QLabel("Size:"))
         self.vscale_combo = _make_video_scale_combo(default=1)
         video_row.addWidget(self.vscale_combo)
+        video_row.addSpacing(10)
+        self.sharp_text_cb = QCheckBox("High-quality text")
+        self.sharp_text_cb.setToolTip(
+            "Draw the channel labels, timer and scale bar at the video's final size\n"
+            "instead of enlarging them with the image, so the text is not blocky on a\n"
+            "small crop.\n"
+            "The video is enlarged with sharp pixels (as with Size) until it is at least\n"
+            f"{TEXT_MIN_HEIGHT} px tall or {TEXT_MIN_WIDTH} px wide, or more if Size asks for more,\n"
+            "so the text is equally fine whatever the crop. The image pixels are not\n"
+            "changed.\n"
+            "'Preview export' shows the result. Applies to Process and Export.")
+        video_row.addWidget(self.sharp_text_cb)
         toolbar.addWidget(self._w_video)
         toolbar.addStretch(1)
         toolbar.addSpacing(14)
@@ -4614,6 +4906,39 @@ class MainWindow(QMainWindow):
         export_layout.addWidget(labels_group)  # moved to Export tab
         # (ann2_row is now empty since both groups were re-homed into tabs)
 
+        # Video layout group: how the panels of the exported video are arranged.
+        layout_group = QGroupBox("Video Layout  (Process and Export)")
+        vl_layout = QHBoxLayout(layout_group)
+        vl_layout.setContentsMargins(8, 6, 8, 6)
+        vl_layout.setSpacing(6)
+        vl_layout.addWidget(QLabel("Arrange:"))
+        self.video_layout_combo = QComboBox()
+        for _lbl, _val in VIDEO_LAYOUTS:
+            self.video_layout_combo.addItem(_lbl, _val)
+        self.video_layout_combo.setToolTip(
+            "2×2 grid: four places; an empty place, or the panel of a channel that is\n"
+            "unticked, is black.\n"
+            "Row / Column: only the panels that are shown, side by side or stacked, so\n"
+            "three panels leave no black square. Panels set to — and the panels of\n"
+            "unticked channels are left out.\n"
+            "'Preview export' shows the arrangement.")
+        vl_layout.addWidget(self.video_layout_combo)
+        vl_layout.addSpacing(6)
+        vl_layout.addWidget(QLabel("Order:"))
+        self.panel_combos: list[QComboBox] = []
+        for _i, _default in enumerate(PANEL_KEYS):
+            _cb = QComboBox()
+            for _lbl, _val in PANEL_CHOICES:
+                _cb.addItem(_lbl, _val)
+            _cb.setCurrentIndex([k for _l, k in PANEL_CHOICES].index(_default))
+            _cb.setToolTip(
+                "The panel in this place. In the 2×2 grid the places run top-left,\n"
+                "top-right, bottom-left, bottom-right; in a row or column, first to last.")
+            vl_layout.addWidget(QLabel(f"{_i + 1}:"))
+            vl_layout.addWidget(_cb)
+            self.panel_combos.append(_cb)
+        export_layout.addWidget(layout_group)
+
         # Wire up new controls
         self.start_frame_spin.valueChanged.connect(self._on_frame_range_changed)
         self.end_frame_spin.valueChanged.connect(self._on_frame_range_changed)
@@ -4643,6 +4968,11 @@ class MainWindow(QMainWindow):
         for _field in (self.label_phase_field, self.label_gfp_field,
                        self.label_mcherry_field, self.label_composite_field):
             _field.textChanged.connect(self._update_preview)
+        self.video_layout_combo.currentIndexChanged.connect(self._update_preview)
+        for _cb in self.panel_combos:
+            _cb.currentIndexChanged.connect(self._update_preview)
+        self.sharp_text_cb.toggled.connect(self._update_preview)
+        self.vscale_combo.currentIndexChanged.connect(self._update_preview)
 
         # Channel toggles + mode buttons
         chan_row = QHBoxLayout()
@@ -5672,19 +6002,88 @@ class MainWindow(QMainWindow):
             out[t] -= float(out[t, y:y + h, x:x + w].mean())
         return out
 
+    def _visibility(self) -> ChannelVisibility:
+        return ChannelVisibility(phase=self.phase_cb.isChecked(),
+                                 gfp=self.gfp_cb.isChecked(),
+                                 mcherry=self.mch_cb.isChecked())
+
+    def _overlay_options(self) -> dict:
+        """The channel-label, scale-bar and timer settings, under the names
+        Pipeline.process() and Pipeline.draw_overlays() take them. The preview
+        and the export both draw from this, so they cannot differ."""
+        return dict(
+            scale_bar_visible=self.sb_visible_cb.isChecked(),
+            scale_bar_um=self.sb_size_spin.value(),
+            scale_bar_position=self.sb_pos_combo.currentData(),
+            scale_bar_x_offset=self.sb_x_spin.value(),
+            scale_bar_y_offset=self.sb_y_spin.value(),
+            scale_bar_text_center=self.sb_center_cb.isChecked(),
+            scale_bar_text_above=self.sb_above_cb.isChecked(),
+            timer_enabled=self.timer_cb.isChecked(),
+            timer_format=self.timer_fmt_combo.currentData(),
+            timer_interval_s=self.timer_interval_spin.value(),
+            timer_t0=self.timer_t0_spin.value() - 1,
+            timer_times_s=self._timer_times() if self.timer_cb.isChecked() else None,
+            timer_position=self.timer_pos_combo.currentData(),
+            timer_x_offset=self.timer_x_spin.value(),
+            timer_y_offset=self.timer_y_spin.value(),
+            timer_decimals=self.timer_decimals_spin.value(),
+            channel_labels=(
+                {
+                    "phase":     self.label_phase_field.text(),
+                    "gfp":       self.label_gfp_field.text(),
+                    "mcherry":   self.label_mcherry_field.text(),
+                    "composite": self.label_composite_field.text(),
+                } if self.labels_cb.isChecked() else None
+            ),
+            channel_label_position=self.label_pos_combo.currentData(),
+            label_x_offset=self.label_x_spin.value(),
+            label_y_offset=self.label_y_spin.value(),
+        )
+
+    def _video_layout(self) -> tuple[str, list]:
+        """(arrangement, panel order) of the exported video, as set under
+        Export → Video Layout. The order has one entry per place; None is —."""
+        return (self.video_layout_combo.currentData(),
+                [cb.currentData() for cb in self.panel_combos])
+
+    def _export_look(self) -> tuple[Optional[tuple], int]:
+        """What 'Process and Export' would write now: ((arrangement, panels),
+        enlargement). The first is None when a row or column has no panel to
+        show; the enlargement is 1 unless High-quality text is ticked."""
+        d = self._data
+        arrangement, order = self._video_layout()
+        panels = video_panels(arrangement, order, self._visibility())
+        crop = self.roi_view.crop_roi()
+        pw, ph = (crop[2], crop[3]) if crop else (d.width, d.height)
+        try:
+            frame_h, frame_w, _boxes = panel_boxes(arrangement, panels, ph, pw)
+        except ValueError:
+            return None, 1
+        scale = (resolve_text_upscale(self.vscale_combo.currentData(), frame_h, frame_w)
+                 if self.sharp_text_cb.isChecked() else 1)
+        return (arrangement, panels), scale
+
     def _render_preview_frame(
         self,
         time_override: Optional[int] = None,
         force_full: bool = False,
+        layout: Optional[tuple] = None,
+        text_scale: int = 1,
     ) -> tuple[np.ndarray, tuple[int, int]]:
-        """Build the 2x2 grid for the current state.
+        """Build the frame for the current state: the 2x2 grid by default.
 
         `time_override`: render this frame instead of the current time. Used by
         the reference thumbnail in Manual mode.
         `force_full`: ignore the canvas's preview-mode crop (always show the
         full uncropped grid). Used for the reference thumbnail.
+        `layout`: (arrangement, panels) to show instead of the 2×2 grid, and
+        `text_scale`: enlarge the frame by this whole factor and draw the
+        labels at that size. 'Preview export' uses both (see _export_look) to
+        show the video as it will be written.
 
-        Returns (grid_uint8, (single_panel_width, single_panel_height)).
+        Returns (frame_uint8, (single_panel_width, single_panel_height)), the
+        panel size being in image pixels.
         """
         assert self._data is not None
         t = self._time if time_override is None else time_override
@@ -5714,44 +6113,15 @@ class MainWindow(QMainWindow):
             gp_u8 = gp_u8[cy:cy + ch, cx:cx + cw]
             mc_u8 = mc_u8[cy:cy + ch, cx:cx + cw]
 
-        grid = Pipeline._make_grid(ph_u8, gp_u8, mc_u8, self.merge_combo.currentData())
-
-
-        if self.labels_cb.isChecked():
-            Pipeline._draw_channel_labels(
-                grid,
-                {
-                    "phase":     self.label_phase_field.text(),
-                    "gfp":       self.label_gfp_field.text(),
-                    "mcherry":   self.label_mcherry_field.text(),
-                    "composite": self.label_composite_field.text(),
-                },
-                self.label_pos_combo.currentData(),
-                x_offset=self.label_x_spin.value(),
-                y_offset=self.label_y_spin.value(),
-            )
-        if self._data.um_per_px and self.sb_visible_cb.isChecked():
-            Pipeline._draw_scale_bar(
-                grid, self._data.um_per_px,
-                self.sb_size_spin.value(),
-                self.sb_pos_combo.currentData(),
-                x_offset=self.sb_x_spin.value(),
-                y_offset=self.sb_y_spin.value(),
-                text_center=self.sb_center_cb.isChecked(),
-                text_above=self.sb_above_cb.isChecked(),
-            )
-        if self.timer_cb.isChecked():
-            Pipeline._draw_timer(
-                grid, t,
-                self.timer_fmt_combo.currentData(),
-                self.timer_interval_spin.value(),
-                self.timer_pos_combo.currentData(),
-                x_offset=self.timer_x_spin.value(),
-                y_offset=self.timer_y_spin.value(),
-                decimals=self.timer_decimals_spin.value(),
-                t0=self.timer_t0_spin.value() - 1,
-                times_s=self._timer_times(),
-            )
+        arrangement, panels = layout or ("grid", PANEL_KEYS)
+        grid = Pipeline.compose_frame(ph_u8, gp_u8, mc_u8, self.merge_combo.currentData(),
+                                      arrangement, panels)
+        scale = max(1, int(text_scale))
+        if scale > 1:
+            grid = np.repeat(np.repeat(grid, scale, axis=0), scale, axis=1)
+        Pipeline.draw_overlays(grid, t, self._data.um_per_px, scale=scale,
+                               layout=arrangement, panels=panels,
+                               **self._overlay_options())
         return grid, (ph_u8.shape[1], ph_u8.shape[0])
 
     def _luts_at(self, t: int) -> tuple[ChannelLUT, ChannelLUT, ChannelLUT]:
@@ -5782,8 +6152,17 @@ class MainWindow(QMainWindow):
         # before _load_position() has cached the new file's stacks.
         if self._data is None or self._phase_pos is None:
             return
-        grid, img_wh = self._render_preview_frame()
         panel = self.view_combo.currentData()
+        layout, scale = None, 1
+        if self.roi_view._mode == MODE_PREVIEW and panel is None:
+            # Preview export with all panels shown: the frame as the video
+            # will hold it, in the chosen arrangement and with the text at
+            # the size it will be drawn. (A row or column with nothing to
+            # show falls back to the grid; the export itself refuses.)
+            layout, scale = self._export_look()
+            if layout is None:
+                scale = 1
+        grid, img_wh = self._render_preview_frame(layout=layout, text_scale=scale)
         if panel is not None:
             # Single-channel view: the chosen quadrant, at the scene origin, so
             # ROI coordinates are the same as on the grid's Phase panel.
@@ -5793,7 +6172,8 @@ class MainWindow(QMainWindow):
             grid = np.ascontiguousarray(grid[r * ph:(r + 1) * ph, c * pw:(c + 1) * pw])
         # We use show_grid (full rebuild) when geometry might have changed
         # (mode toggles or crop changes); otherwise update_grid is fast.
-        self.roi_view.show_grid(grid, img_wh, (self._data.width, self._data.height))
+        self.roi_view.show_grid(grid, img_wh, (self._data.width, self._data.height),
+                                pixel_scale=scale)
 
     # ---- export ----------------------------------------------------------
 
@@ -5820,9 +6200,20 @@ class MainWindow(QMainWindow):
             )
             if ans != QMessageBox.StandardButton.Yes:
                 return
+        visibility = self._visibility()
+        arrangement, order = self._video_layout()
+        panels = video_panels(arrangement, order, visibility)
+        try:
+            _fh, grid_w, _boxes = panel_boxes(
+                arrangement, panels,
+                crop_roi[3] if crop_roi else self._data.height,
+                crop_roi[2] if crop_roi else self._data.width)
+        except ValueError as e:
+            QMessageBox.warning(self, "No panel to show", str(e))
+            return
         if self.sb_visible_cb.isChecked() and self._data.um_per_px:
-            # The video is two panels wide; a longer bar would be left out.
-            grid_w = 2 * (crop_roi[2] if crop_roi else self._data.width)
+            # The bar is drawn across the whole frame (two panels wide in the
+            # 2×2 grid); a longer bar would be left out.
             bar_px = int(round(self.sb_size_spin.value() / self._data.um_per_px))
             if bar_px > grid_w:
                 QMessageBox.warning(
@@ -5842,12 +6233,6 @@ class MainWindow(QMainWindow):
         )
         if not out_path:
             return
-
-        visibility = ChannelVisibility(
-            phase=self.phase_cb.isChecked(),
-            gfp=self.gfp_cb.isChecked(),
-            mcherry=self.mch_cb.isChecked(),
-        )
 
         t_export_start = self.start_frame_spin.value() - 1  # convert to 0-indexed
         t_export_end   = self.end_frame_spin.value() - 1
@@ -5873,6 +6258,13 @@ class MainWindow(QMainWindow):
                 luts["phase_luts"], luts["gfp_luts"], luts["mcherry_luts"])
 
             fps = int(self.fps_spin.value())
+            crf, pxfmt = self.quality_combo.currentData()
+            size = self.vscale_combo.currentData()
+            sharp_text = self.sharp_text_cb.isChecked()
+            overlay_opts = self._overlay_options()
+            um_per_px = self._data.um_per_px
+            # With High-quality text the frames are rendered bare; the labels
+            # are drawn on each one after it has been enlarged (see below).
             frames = Pipeline.process(
                 self._data,
                 position=self._position,
@@ -5885,51 +6277,45 @@ class MainWindow(QMainWindow):
                 phase_luts=phase_luts,
                 gfp_luts=gfp_luts,
                 mcherry_luts=mcherry_luts,
-                scale_bar_visible=self.sb_visible_cb.isChecked(),
-                scale_bar_um=self.sb_size_spin.value(),
-                scale_bar_position=self.sb_pos_combo.currentData(),
-                scale_bar_x_offset=self.sb_x_spin.value(),
-                scale_bar_y_offset=self.sb_y_spin.value(),
-                scale_bar_text_center=self.sb_center_cb.isChecked(),
-                scale_bar_text_above=self.sb_above_cb.isChecked(),
-                timer_enabled=self.timer_cb.isChecked(),
-                timer_format=self.timer_fmt_combo.currentData(),
-                timer_interval_s=self.timer_interval_spin.value(),
-                timer_t0=self.timer_t0_spin.value() - 1,
-                timer_times_s=self._timer_times(),
-                timer_position=self.timer_pos_combo.currentData(),
-                timer_x_offset=self.timer_x_spin.value(),
-                timer_y_offset=self.timer_y_spin.value(),
-                timer_decimals=self.timer_decimals_spin.value(),
-                channel_labels=(
-                    {
-                        "phase":     self.label_phase_field.text(),
-                        "gfp":       self.label_gfp_field.text(),
-                        "mcherry":   self.label_mcherry_field.text(),
-                        "composite": self.label_composite_field.text(),
-                    } if self.labels_cb.isChecked() else None
-                ),
-                channel_label_position=self.label_pos_combo.currentData(),
-                label_x_offset=self.label_x_spin.value(),
-                label_y_offset=self.label_y_spin.value(),
                 frame_start=t_export_start,
                 frame_end=t_export_end,
                 progress=on_progress,
                 merge_mode=self.merge_combo.currentData(),
+                layout=arrangement,
+                panel_order=order,
+                overlays=not sharp_text,
+                **overlay_opts,
             )
             self.statusBar().showMessage(f"Encoding {len(frames)} frames at {fps} fps to MP4…")
             self.progress.setRange(0, len(frames))
             self.progress.setValue(0)
             QApplication.processEvents()
-            crf, pxfmt = self.quality_combo.currentData()
-            VideoExporter.write(frames, out_path, fps=fps, crf=crf,
-                                pixelformat=pxfmt, progress=on_progress,
-                                upscale=self.vscale_combo.currentData())
+            frame_h, frame_w = frames[0].shape[:2]
+            if sharp_text:
+                factor = resolve_text_upscale(size, frame_h, frame_w)
+
+                def draw_text(frame: np.ndarray, i: int) -> None:
+                    Pipeline.draw_overlays(
+                        frame, t_export_start + i, um_per_px, scale=factor,
+                        layout=arrangement, panels=panels, **overlay_opts)
+
+                VideoExporter.write(frames, out_path, fps=fps, crf=crf,
+                                    pixelformat=pxfmt, progress=on_progress,
+                                    upscale=factor, overlay=draw_text)
+            else:
+                factor = resolve_upscale(size, frame_h, frame_w)
+                VideoExporter.write(frames, out_path, fps=fps, crf=crf,
+                                    pixelformat=pxfmt, progress=on_progress,
+                                    upscale=size)
+            size_note = f"\n{frame_w * factor} × {frame_h * factor} px"
+            if factor > 1:
+                size_note += f" (pixels enlarged {factor}×"
+                size_note += ", text drawn at that size)" if sharp_text else ")"
             note = ("\n\nThis is a 4:4:4 video. It plays in VLC, QuickTime, Premiere "
                     "and ImageJ, but not in Windows' own players or PowerPoint; "
                     "choose the Compatible quality for those."
                     if pxfmt == "yuv444p" else "")
-            QMessageBox.information(self, "Done", f"Saved:\n{out_path}{note}")
+            QMessageBox.information(self, "Done", f"Saved:\n{out_path}{size_note}{note}")
             self.statusBar().showMessage(f"Saved {out_path}")
         except Exception as e:
             QMessageBox.critical(self, "Processing failed", str(e))
@@ -6690,7 +7076,7 @@ class MainWindow(QMainWindow):
         # (the progress bar needs it), so lock everything that would change
         # what is being exported. The time slider stays usable.
         for wdg in (self.roi_view, self.tabs, self._w_frames, self._w_channels,
-                    self._w_tools, self._w_crop):
+                    self._w_tools, self._w_crop, self._w_video):
             wdg.setEnabled(not busy)
         self.pos_combo.setEnabled(not busy and self._data is not None
                                   and self._data.n_positions > 1)

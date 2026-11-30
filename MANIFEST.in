@@ -1,0 +1,6 @@
+include LICENSE
+include README.md
+include CHANGELOG.md
+include requirements.txt
+include test_core.py
+include Setup.bat Launch.bat setup_macos.sh Launch.command

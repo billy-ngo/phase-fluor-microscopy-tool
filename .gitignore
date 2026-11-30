@@ -4,6 +4,11 @@ venv/
 __pycache__/
 *.pyc
 
+# Made by "python -m build"
+build/
+dist/
+*.egg-info/
+
 # Created when the app runs
 launch-log.txt
 
