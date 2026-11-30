@@ -392,6 +392,25 @@ def test_layouts():
     check(stacked.shape == (360, 160, 3), f"column of three panels, got {stacked.shape}")
 
 
+def test_crop_shape_fits_the_image():
+    f = mt.fit_aspect
+    check(f(300, 150, (1, 1), 1000, 1000) == (300, 300), "sized from the width")
+    check(f(300, 150, (1, 1), 1000, 1000, "h") == (150, 150), "sized from the height")
+    check(f(300, 150, (16, 9), 160, 1000) == (160, 90), "limited by the room in width")
+    check(f(300, 150, (16, 9), 1000, 45) == (80, 45), "limited by the room in height")
+    check(f(300, 150, (9, 16), 0, 100) == (0, 0), "no room gives no box")
+    rng = np.random.default_rng(2)
+    worst = 0.0
+    for aspect in mt.CROP_ASPECTS.values():
+        for w, h, room_w, room_h in rng.uniform(1, 2000, (200, 4)):
+            for lead in ("w", "h"):
+                fw, fh = f(w, h, aspect, room_w, room_h, lead)
+                worst = max(worst, abs(fw * aspect[1] - fh * aspect[0]))
+                if fw > room_w + 1e-9 or fh > room_h + 1e-9 or fw > max(w, h * aspect[0] / aspect[1]) + 1e-9:
+                    check(False, f"{aspect}: {fw} x {fh} leaves the room {room_w} x {room_h}")
+    check(worst < 1e-6, f"every result has the asked ratio and fits its room (worst error {worst:.2g})")
+
+
 def test_text_at_video_resolution():
     r = mt.resolve_text_upscale
     check(r(1, 200, 200) == 6, f"a 200 px frame is enlarged 6x to reach 1080 px, got {r(1, 200, 200)}")

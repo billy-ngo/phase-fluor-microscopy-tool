@@ -15,10 +15,9 @@ Current version: **1.1** (see [Versions](#versions)).
 
 ## Install
 
-There are two ways. Both need Python: on Windows install it from
-<https://www.python.org/downloads/> and tick **Add python.exe to PATH** on the
-first installer screen; on macOS install it from
-<https://www.python.org/downloads/macos/> or with `brew install python@3.12`.
+Python is needed first: from <https://www.python.org/downloads/> (on Windows,
+tick **Add python.exe to PATH** in the installer) or, on macOS, with
+`brew install python@3.12`.
 
 ### With pip
 
@@ -26,17 +25,14 @@ first installer screen; on macOS install it from
 pip install microscopy-timelapse-tool
 ```
 
-Then start the app with:
+Then start the app, optionally with a file:
 
 ```bash
-microscopy-timelapse-tool
+microscopy-timelapse-tool [file.nd2]
 ```
 
-A file can be given after the command: `microscopy-timelapse-tool file.nd2`.
-On Windows, if `pip` is not found, use `py -m pip install microscopy-timelapse-tool`;
-if the command is not found afterwards, start the app with
-`py -m microscopy_timelapse` (`python3 -m microscopy_timelapse` on macOS).
-To update: `pip install --upgrade microscopy-timelapse-tool`.
+If a command is not found, use `py -m pip install microscopy-timelapse-tool`
+and `py -m microscopy_timelapse` on Windows (`python3 -m …` on macOS).
 
 ### From a download
 
@@ -78,8 +74,9 @@ folder in your home folder.
    for minimum and maximum and the dot on the curve for gamma (above 1 brightens
    the midtones), or type the minimum and maximum. `Auto` restores the automatic
    range.
-4. **Crop region** (optional): drag a box, or type X, Y, W and H. The crop can
-   be free, a fixed aspect ratio or a fixed size.
+4. **Crop region** (optional): drag a box, or type X, Y, W and H. `Shape`
+   keeps the box free, at a fixed aspect ratio or, with *Fixed size*, at the W
+   and H typed (a click then places it).
 5. **Preview export** shows the frame exactly as the video will contain it,
    including the panel layout and high-quality text if they are set.
 6. **Export** (see below).
@@ -107,36 +104,24 @@ folder in your home folder.
 
 ### Video layout
 
-Under **Export → Video Layout**, `Arrange` sets how the panels of the
-`Process and Export` video are placed, and `Order` sets which panel goes in
-each place (Phase, GFP, mCherry, Merge, or — for none):
+Under **Export → Video Layout**, `Arrange` places the panels of the
+`Process and Export` video as a 2×2 grid, a row or a column, and `Order` sets
+the panel in each place (— for none).
 
-- **2×2 grid** (the default): four places, filled top-left, top-right,
-  bottom-left, bottom-right. An empty place, or the panel of an unticked
-  channel, is black.
-- **Row** and **Column**: only the panels that are shown, side by side or
-  stacked. Places set to — and the panels of unticked channels are left out,
-  so phase, GFP and merge make three panels with no black square.
+- In the grid, an empty place or an unticked channel is black.
+- In a row or column, empty places and unticked channels are left out, so
+  phase, GFP and merge make three panels with no black square.
 
-The scale bar and timer are placed on the whole frame, the channel labels on
-each panel. The example set, the strip and the timeline have their own layouts
-and are not affected.
+The other exports keep their own layouts.
 
 ### High-quality text
 
-On a small crop the channel labels, timer and scale-bar label are only a few
-pixels tall, and look blocky when the video is enlarged. With
-**High-quality text** ticked (next to `Size`), `Process and Export` draws them
-at the video's final size instead:
-
-- The video is enlarged by a whole factor with sharp pixels, as with `Size`,
-  until it is at least 1080 px tall or 1920 px wide (more if `Size` asks for
-  more). The text therefore has the same fineness for a small crop and for the
-  whole field.
-- The image pixels are not changed: each becomes a square block. The scale bar
-  keeps its length in image pixels.
-- Positions and offsets stay as set, in image pixels, so the layout is the one
-  the preview shows without the option.
+On a small crop the labels, timer and scale-bar label are only a few pixels
+tall and look blocky when the video is enlarged. **High-quality text** (also
+under Video Layout) draws them at the video's final size: the video is
+enlarged with sharp pixels until it is at least 1080 px tall or 1920 px wide,
+so the text is equally fine for any crop. Image pixels, the scale-bar length
+and all positions are unchanged.
 
 ## Other controls
 

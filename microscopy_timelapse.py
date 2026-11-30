@@ -1,18 +1,9 @@
 """Microscopy Timelapse Processor.
 
-Reads a multi-position Nikon .nd2 timelapse with Phase / GFP / mCherry channels
-and lets the user interactively tune the look of the exported MP4:
-
-  * Navigate timepoints (slider) and stage positions (dropdown).
-  * Toggle channel visibility (changes the export, not just the preview).
-  * Set a background ROI for per-frame fluorescence background subtraction.
-  * Define a crop region (the export is cropped, but the crop is non-destructive
-    — the underlying ND2 data is never modified, so you can adjust it any time).
-  * Adjust per-channel LUTs graphically: drag min/max handles on the channel
-    histogram; drag the dot on the curve for gamma (above 1 brightens midtones).
-  * Preview the exact 2x2 grid frame the export will produce, with a scale bar
-    sized from the .nd2's spatial calibration.
-  * Export videos, per-channel TIFF frames, strips and timeline figures.
+A desktop app that reads a Nikon .nd2 timelapse with phase, GFP and mCherry
+channels and exports videos, TIFF frames and figure panels. Background
+subtraction, crop, display range, scale bar, timer and labels are set on a
+preview of the exact frame that is exported. The .nd2 file is never modified.
 
 Run:    python microscopy_timelapse.py [file.nd2]
         python microscopy_timelapse.py --version
@@ -593,19 +584,11 @@ QScrollBar::handle:vertical { background: #504830; min-height: 20px; }
 """
 
 # ---- shadcn/ui-inspired themes -----------------------------------------------
-# Design tokens taken from shadcn/ui's default "neutral" palette (Tailwind's
-# neutral scale): a near-achromatic ramp, hairline 1px borders, generous corner
-# radii and muted-foreground secondary text. shadcn itself is React + Tailwind,
-# so none of its code is usable here — this is the visual language re-expressed
-# in Qt stylesheets. Qt QSS has no transitions or box-shadow, so the motion and
-# elevation parts of that design language are deliberately absent.
-
-# No font-family is set on purpose. QSS treats even "sans-serif" as a literal
-# family name rather than a CSS generic, so any value Qt cannot match costs an
-# alias-resolution pass at startup and logs a warning — and Qt exposes neither
-# "Inter" nor "SF Pro Text" nor "Segoe UI" on macOS. Omitting it leaves Qt on
-# the platform UI font (SF on macOS, Segoe UI on Windows), which is both the
-# native choice and the closest match to shadcn's Inter on each platform.
+# The neutral palette of shadcn/ui as Qt stylesheets: a near-achromatic ramp,
+# hairline borders, rounded corners and muted secondary text.
+#
+# No font-family is set, so Qt uses the platform's own UI font. A family name
+# Qt cannot match costs a lookup and a warning at start-up.
 
 
 def _shadcn_qss(
@@ -1077,6 +1060,20 @@ def rotate_roi(roi, k: int, w: int, h: int):
 # Appending a continuation file
 # ---------------------------------------------------------------------------
 
+def fit_aspect(w: float, h: float, aspect: tuple, room_w: float, room_h: float,
+               lead: str = "w") -> tuple[float, float]:
+    """A (width, height) of the ratio aspect = (aw, ah), sized from the width
+    (from the height when lead is "h") and no larger than room_w × room_h.
+
+    Used wherever the crop box has a fixed shape, so that at the edge of the
+    image the box stops growing instead of being cut to another shape.
+    """
+    r = aspect[0] / aspect[1]
+    w = h * r if lead == "h" else w
+    w = max(0.0, min(w, room_w, room_h * r))
+    return w, w / r
+
+
 def measure_join_shift(before: np.ndarray, after: np.ndarray
                        ) -> tuple[int, int, float]:
     """Integer (dx, dy) by which `after` is displaced relative to `before`,
@@ -1094,9 +1091,8 @@ def measure_join_shift(before: np.ndarray, after: np.ndarray
 
 
 def shift_frames(arr: np.ndarray, dx: int, dy: int) -> np.ndarray:
-    """Move image content by (dx, dy) px on the last two axes, zero-filled.
-    Zero is the same fill NIS uses for registration padding in *aligned*
-    files, so downstream code already treats it as "no data"."""
+    """Move image content by (dx, dy) px on the last two axes; the uncovered
+    edge is zero."""
     if dx == 0 and dy == 0:
         return arr
     out = np.zeros_like(arr)
@@ -1334,9 +1330,8 @@ class ChannelVisibility:
 
 
 # How the fluorescence channels combine in the merged (composite) panel.
-# Additive is the Nikon NIS-Elements look: overlapping GFP + mCherry read as
-# yellow. The layered modes paint one channel *over* the other instead, so
-# where the top channel is displayed it hides the one beneath (no yellow).
+# Additive: overlapping GFP + mCherry read as yellow. The layered modes paint
+# one channel over the other, so the top one hides the one beneath.
 MERGE_MODES: list[tuple[str, str]] = [
     ("Additive (yellow overlap)", "additive"),
     ("mCherry over GFP",          "mch_over_gfp"),
@@ -1686,7 +1681,7 @@ class Pipeline:
         phase: np.ndarray, gfp: np.ndarray, mch: np.ndarray,
         merge_mode: str = "additive",
     ) -> np.ndarray:
-        """Build a (2H, 2W, 3) uint8 panel with Nikon-style pseudocolor.
+        """Build a (2H, 2W, 3) uint8 panel in pseudocolour.
 
         Per-panel:
           * Phase   -> gray             (R=G=B=phase)
@@ -1968,8 +1963,8 @@ class VideoExporter:
 
 
 # Video size choices: (label, factor). 0 = auto. Enlarging uses nearest-
-# neighbour (each pixel becomes an N×N block) so small crops stay sharp: a
-# 94 px video is otherwise smoothed by every player and by Premiere.
+# neighbour (each pixel becomes an N×N block), so a small crop is not smoothed
+# by the player.
 VIDEO_SCALES: list[tuple[str, int]] = [
     ("Native (1×)", 1), ("2× sharp", 2), ("4× sharp", 4), ("8× sharp", 8),
     ("Auto — sharp, ≥ 720 px tall", 0),
@@ -2011,9 +2006,8 @@ def _make_video_scale_combo(default: int = 1) -> QComboBox:
         cb.addItem(lbl, f)
     cb.setCurrentIndex([f for _l, f in VIDEO_SCALES].index(default))
     cb.setToolTip(
-        "Enlarge the video with sharp, blocky pixels (nearest neighbour).\n"
-        "Small crops otherwise look soft, because players and Premiere smooth\n"
-        "them when they scale them up. TIFF frames are never enlarged.")
+        "Enlarge the video by a whole factor with sharp pixels, so that a small\n"
+        "crop is not blurred by the player. TIFF frames are never enlarged.")
     return cb
 
 
@@ -2282,7 +2276,6 @@ class TimelineExporter:
             panel_np = np.asarray(img)[py0:py0 + ph, px0:px0 + pw].copy()
             um_per_px = scale_bar_info["um_per_px"]
             length_um = scale_bar_info["length_um"]
-            # Use 20px offset from panel edges
             Pipeline._draw_scale_bar(
                 panel_np, um_per_px, length_um,
                 position="bottom_right", x_offset=12, y_offset=12,
@@ -2317,7 +2310,7 @@ class TimelineExporter:
 # ===========================================================================
 
 class HistogramCanvas(QWidget):
-    """NIS-Elements-style LUT editor.
+    """LUT editor for one channel.
 
     Shows the channel histogram with two draggable handles (vmin/vmax) and a
     midpoint dot on the LUT line. Drag a handle horizontally to move it; drag
@@ -2572,7 +2565,7 @@ class HistogramCanvas(QWidget):
 # ===========================================================================
 
 class HistogramLUTWidget(QGroupBox):
-    """NIS-Elements-style LUT panel for one channel.
+    """LUT panel for one channel.
 
     UI:
       * Histogram canvas with draggable vmin/vmax handles and a draggable
@@ -2762,6 +2755,11 @@ class HistogramLUTWidget(QGroupBox):
 # ===========================================================================
 # ROI / preview canvas
 # ===========================================================================
+
+# Crop shapes with a fixed aspect ratio: Shape choice -> (width, height).
+CROP_ASPECTS: dict[str, tuple[int, int]] = {
+    "1:1": (1, 1), "16:9": (16, 9), "9:16": (9, 16), "4:3": (4, 3),
+}
 
 # Interaction modes for the preview canvas.
 MODE_BG = "bg"
@@ -2961,10 +2959,9 @@ class ROIView(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setResizeAnchor(QGraphicsView.ViewportAnchor.AnchorViewCenter)
         self.setToolTip(
-            "Drag on the image to draw · drag inside a box to move it · drag its edge "
-            "or corner to resize · arrow keys nudge (Shift = 10 px)\n"
-            "Trackpad: two-finger scroll pans, pinch or ⌘/Ctrl+scroll zooms · "
-            "Mouse wheel zooms · Space+drag or middle-drag pans · double-click = fit")
+            "Drag to draw a box · drag inside it to move · drag an edge or corner to "
+            "resize · arrow keys nudge (Shift = 10 px)\n"
+            "Wheel or pinch zooms · Space+drag or middle-drag pans · double-click fits")
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._drag_kind: Optional[str] = None     # "new" | "move" | "resize"
         self._drag_edge: str = ""                 # e.g. "l", "tr"
@@ -3063,18 +3060,6 @@ class ROIView(QGraphicsView):
             self._user_zoom = False
         if not self._user_zoom:
             self.fitInView(self._scene.sceneRect(), Qt.AspectRatioMode.KeepAspectRatio)
-
-    def update_grid(self, grid_rgb: np.ndarray) -> None:
-        """Swap in a new pixmap without disturbing the ROI rectangles."""
-        if self._pixmap_item is None:
-            return
-        new_pix = self._pixmap_from_array(grid_rgb)
-        if new_pix.size() != self._pixmap_item.pixmap().size():
-            # Geometry changed (e.g. enter/exit preview mode crop) — full rebuild.
-            self.show_grid(grid_rgb, (self._img_w, self._img_h),
-                           (self._full_w, self._full_h))
-            return
-        self._pixmap_item.setPixmap(new_pix)
 
     def bg_roi(self) -> Optional[tuple[int, int, int, int]]:
         return self._bg_roi
@@ -3285,16 +3270,17 @@ class ROIView(QGraphicsView):
         if "b" in e: y1 = max(cur.y(), y0 + 1)
         if self._mode == MODE_CROP and self._crop_aspect is not None:
             aw, ah = self._crop_aspect
-            r = aw / ah
             nw, nh = x1 - x0, y1 - y0
             if e in ("l", "r"):
-                nh = nw / r
+                lead = "w"
             elif e in ("t", "b"):
-                nw = nh * r
-            elif nw / r >= nh:
-                nh = nw / r
+                lead = "h"
             else:
-                nw = nh * r
+                lead = "w" if nw * ah / aw >= nh else "h"
+            # Room from the corner that stays put to the edge of the image.
+            nw, nh = fit_aspect(nw, nh, (aw, ah),
+                                x1 if "l" in e else self._img_w - x0,
+                                y1 if "t" in e else self._img_h - y0, lead)
             if "t" in e: y0 = y1 - nh
             else:        y1 = y0 + nh
             if "l" in e: x0 = x1 - nw
@@ -3366,21 +3352,23 @@ class ROIView(QGraphicsView):
         event.accept()
 
     def _constrain_crop_end(self, current: QPointF) -> QPointF:
-        """Apply the aspect-ratio constraint to the drag endpoint of a new box."""
-        if self._crop_aspect is not None:
-            aw, ah = self._crop_aspect
-            if aw <= 0 or ah <= 0:
-                return current
-            r = aw / ah
-            dx = current.x() - self._drag_start.x()
-            dy = current.y() - self._drag_start.y()
-            if abs(dx) >= abs(dy) * r:
-                adj_dy = math.copysign(abs(dx) / r, dy if dy != 0 else (1 if dx >= 0 else -1))
-                return QPointF(current.x(), self._drag_start.y() + adj_dy)
-            else:
-                adj_dx = math.copysign(abs(dy) * r, dx if dx != 0 else (1 if dy >= 0 else -1))
-                return QPointF(self._drag_start.x() + adj_dx, current.y())
-        return current
+        """Apply the aspect-ratio constraint to the drag endpoint of a new box.
+        At the edge of the image the box stops growing; it is never cut to
+        another shape."""
+        if self._crop_aspect is None:
+            return current
+        aw, ah = self._crop_aspect
+        if aw <= 0 or ah <= 0:
+            return current
+        x0, y0 = self._drag_start.x(), self._drag_start.y()
+        dx, dy = current.x() - x0, current.y() - y0
+        sx = math.copysign(1.0, dx if dx != 0 else dy)
+        sy = math.copysign(1.0, dy if dy != 0 else dx)
+        w, h = fit_aspect(abs(dx), abs(dy), (aw, ah),
+                          self._img_w - x0 if sx > 0 else x0,
+                          self._img_h - y0 if sy > 0 else y0,
+                          "w" if abs(dx) * ah >= abs(dy) * aw else "h")
+        return QPointF(x0 + sx * w, y0 + sy * h)
 
     def mouseMoveEvent(self, event) -> None:
         if self._pan_start is not None:
@@ -3471,6 +3459,10 @@ class ROIView(QGraphicsView):
                     self._mode == MODE_CROP and self._crop_px is not None):
                 w = max(1, min(w + dx * n, self._img_w - x))     # Alt/Option + arrows resize
                 h = max(1, min(h + dy * n, self._img_h - y))
+                if self._mode == MODE_CROP and self._crop_aspect is not None:
+                    fw, fh = fit_aspect(w, h, self._crop_aspect, self._img_w - x,
+                                        self._img_h - y, "w" if dx else "h")
+                    w, h = max(1, int(round(fw))), max(1, int(round(fh)))
             else:
                 x = max(0, min(x + dx * n, self._img_w - w))
                 y = max(0, min(y + dy * n, self._img_h - h))
@@ -4081,7 +4073,7 @@ class TimelineDialog(QDialog):
         form.addWidget(ch_group)
 
         # --- Channel labels -------------------------------------------------
-        cl_group = QGroupBox("Channel Labels  (shown left of images)")
+        cl_group = QGroupBox("Channel Labels")
         cl_lay = QGridLayout(cl_group)
         cl_lay.setContentsMargins(8, 6, 8, 6)
         cl_lay.setSpacing(4)
@@ -4102,7 +4094,7 @@ class TimelineDialog(QDialog):
         form.addWidget(cl_group)
 
         # --- Time labels ----------------------------------------------------
-        tl_group = QGroupBox("Time Labels  (shown above each column)")
+        tl_group = QGroupBox("Time Labels")
         tl_lay = QHBoxLayout(tl_group)
         tl_lay.setContentsMargins(8, 6, 8, 6)
         self.tl_show_cb = QCheckBox("Show")
@@ -4214,8 +4206,7 @@ class TimelineDialog(QDialog):
 
     def _luts(self) -> dict:
         """The display ranges as the video export uses them: one per channel,
-        or one per frame in the Smart / Manual per-frame modes (the range of
-        the frame on the slider used to be applied to every frame)."""
+        or one per frame in the Smart / Manual per-frame modes."""
         e = self._mw._export_luts()
         return {
             "phase":   e["phase_luts"] or e["phase_lut"],
@@ -4413,9 +4404,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} {__version__}")
-        # 1200x920 fits on 13" MacBook screens (1440x900 logical) with the
-        # menu bar and Dock visible. Windows users with larger monitors can
-        # resize freely.
+        # Fits a 1440 × 900 screen with the menu bar and Dock visible.
         self.resize(1200, 920)
         _scr = QApplication.primaryScreen()
         if _scr is not None:
@@ -4486,10 +4475,9 @@ class MainWindow(QMainWindow):
         self.append_btn = QPushButton("Append .nd2…")
         self.append_btn.setEnabled(False)
         self.append_btn.setToolTip(
-            "Add a continuation file after the last frame of the one loaded\n"
-            "(e.g. a run restarted the next day). Checks the size, positions and\n"
-            "pixel size match, lines up the field at the join, and keeps the real\n"
-            "time gap in the timer. Nothing is written to disk.")
+            "Join a continuation file after the loaded one. Image size, positions and\n"
+            "pixel size must match. The field can be aligned at the join and the timer\n"
+            "keeps the real time gap. Nothing is written to disk.")
         self.append_btn.clicked.connect(self._on_append)
         toolbar.addWidget(self.append_btn)
         self.process_btn = QPushButton("Process and Export")
@@ -4499,8 +4487,8 @@ class MainWindow(QMainWindow):
         self.timeline_btn = QPushButton("Timeline Export…")
         self.timeline_btn.setEnabled(False)
         self.timeline_btn.setToolTip(
-            "Export selected frames as a publication-quality timeline figure "
-            "with channels stacked vertically."
+            "Export chosen frames as one figure (a row per channel, a column per "
+            "frame) or as single images."
         )
         self.timeline_btn.clicked.connect(self._on_timeline_export)
         toolbar.addWidget(self.timeline_btn)
@@ -4508,28 +4496,24 @@ class MainWindow(QMainWindow):
         self.example_btn.setEnabled(False)
         self.example_btn.setProperty("accent", True)
         self.example_btn.setToolTip(
-            "One click: per-channel TIFF folders, both composites, scale-bar\n"
-            "frames and two 4-panel videos, all from the current LUTs, crop,\n"
-            "background ROI, merge mode and export frame range.\n"
-            "Options are in the Export tab under 'Example set'."
+            "Write into a folder: TIFF frames of every channel and merge, scale-bar\n"
+            "frames, two 4-panel videos (no scale bar, timer or labels) and a settings\n"
+            "file. Every channel is included, ticked or not.\n"
+            "Options: Export tab, Example Set."
         )
         self.example_btn.clicked.connect(self._on_export_example_set)
         toolbar.addWidget(self.example_btn)
         self.save_meta_btn = QPushButton("Save Metadata…")
         self.save_meta_btn.setEnabled(False)
         self.save_meta_btn.setToolTip(
-            "Save a JSON file recording all current settings (file path, crop/BG ROIs, "
-            "LUTs, scale bar, timer, etc.) so you can reproduce the exact output later."
+            "Save every current setting as a JSON file, to reproduce an export later."
         )
         self.save_meta_btn.clicked.connect(lambda: MetadataExporter.save(self))
         toolbar.addWidget(self.save_meta_btn)
         self.load_meta_btn = QPushButton("Load Settings…")
         self.load_meta_btn.setToolTip(
-            "Restore a settings .json (from Save Metadata, or the example_settings.json /\n"
-            "strip_settings.json written beside an export): display ranges, background and\n"
-            "crop boxes, rotation, frame range, merge mode, scale bar, timer and labels.\n"
-            "If the file it was saved from is not the one loaded, it can open it for you,\n"
-            "including a joined pair with the same alignment.")
+            "Restore a settings file saved by Save Metadata or written beside an export.\n"
+            "If it was saved for another file, the app offers to open that file.")
         self.load_meta_btn.clicked.connect(lambda: MetadataExporter.load(self))
         toolbar.addWidget(self.load_meta_btn)
         toolbar.addSpacing(20)
@@ -4556,32 +4540,22 @@ class MainWindow(QMainWindow):
         ]:
             self.quality_combo.addItem(_lbl, _val)
         self.quality_combo.setToolTip(
-            "Best = H.264 CRF 0 4:4:4: as decoded by macOS, pixels are within 1 grey\n"
-            "level of the preview. (True RGB-lossless formats were tested: macOS either\n"
-            "can't open them or shows wrong colours.) CRF 1 is within ~4 levels.\n"
-            "4:4:4 videos do not play in Windows' own players or in PowerPoint; use VLC,\n"
-            "QuickTime, Premiere or ImageJ, or choose Compatible.\n"
-            "4:2:0 plays everywhere but halves colour resolution — avoid for fine detail.\n"
-            "If a video looks soft, the cause is usually enlargement, not compression:\n"
-            "use Size to enlarge with sharp pixels."
+            "Best and Near-lossless stay within 1 and about 4 grey levels of the preview.\n"
+            "4:4:4 keeps full colour resolution but does not play in Windows' own players\n"
+            "or PowerPoint; use VLC, QuickTime, Premiere or ImageJ.\n"
+            "Compatible (4:2:0) plays everywhere at half the colour resolution."
         )
         video_row.addWidget(self.quality_combo)
         video_row.addSpacing(14)
         video_row.addWidget(QLabel("Size:"))
         self.vscale_combo = _make_video_scale_combo(default=1)
         video_row.addWidget(self.vscale_combo)
-        video_row.addSpacing(10)
+        # Placed in the Video Layout group of the Export tab, further down.
         self.sharp_text_cb = QCheckBox("High-quality text")
         self.sharp_text_cb.setToolTip(
-            "Draw the channel labels, timer and scale bar at the video's final size\n"
-            "instead of enlarging them with the image, so the text is not blocky on a\n"
-            "small crop.\n"
-            "The video is enlarged with sharp pixels (as with Size) until it is at least\n"
-            f"{TEXT_MIN_HEIGHT} px tall or {TEXT_MIN_WIDTH} px wide, or more if Size asks for more,\n"
-            "so the text is equally fine whatever the crop. The image pixels are not\n"
-            "changed.\n"
-            "'Preview export' shows the result. Applies to Process and Export.")
-        video_row.addWidget(self.sharp_text_cb)
+            "Draw the labels, timer and scale bar at the video's final size, so the\n"
+            "text is not blocky on a small crop. The video is enlarged with sharp pixels\n"
+            f"to at least {TEXT_MIN_HEIGHT} px tall or {TEXT_MIN_WIDTH} px wide; image pixels are unchanged.")
         toolbar.addWidget(self._w_video)
         toolbar.addStretch(1)
         toolbar.addSpacing(14)
@@ -4590,7 +4564,7 @@ class MainWindow(QMainWindow):
         for _lbl, _val in LAYOUTS:
             self.layout_combo.addItem(_lbl, _val)
         self.layout_combo.setToolTip(
-            "Wide monitor: controls under the image (the original layout).\n"
+            "Wide monitor: controls under the image.\n"
             "Laptop: image on the left at full height, controls in a side panel.\n"
             "Image focus: as Laptop with the side panel folded away — drag the\n"
             f"divider at the right edge, or press {_CMD_KEY}\\, to bring it back.")
@@ -4600,14 +4574,11 @@ class MainWindow(QMainWindow):
         self.theme_combo = QComboBox()
         for _tname, _theme in THEMES.items():
             self.theme_combo.addItem(_theme.display, _tname)
-        # Connect the signal BEFORE setting the index so the initial change
-        # fires _on_theme_changed and actually applies the Y2K stylesheet
-        # (otherwise the app keeps whatever theme main() preloaded).
+        # Connected before the index is set, so that setting it applies the theme.
         self.theme_combo.currentIndexChanged.connect(self._on_theme_changed)
         _y2k_idx = next(i for i, k in enumerate(THEMES) if k == "y2k")
         self.theme_combo.setCurrentIndex(_y2k_idx)
-        # Belt-and-suspenders: if Y2K happened to be index 0 (no change signal),
-        # apply it explicitly so we're never out of sync with the combo.
+        # No signal fires when the index was already this one.
         self._on_theme_changed()
         toolbar.addWidget(self.theme_combo)
         toolbar.setContentsMargins(0, 0, 0, 0)
@@ -4647,9 +4618,8 @@ class MainWindow(QMainWindow):
         self.play_btn.setEnabled(False)
         self.play_btn.setMinimumWidth(88)
         self.play_btn.setToolTip(
-            "Play the timelapse in the preview (shortcut: P).\n"
-            "Plays the export frame range (Start–End frames), so trimming out-of-focus\n"
-            "frames there also trims what plays. Drag the slider to pause.")
+            "Play the export frame range in the preview (shortcut: P).\n"
+            "Drag the slider to pause.")
         self.play_btn.clicked.connect(self._toggle_play)
         play_row.addWidget(self.play_btn)
         play_row.addWidget(QLabel("Speed:"))
@@ -4657,8 +4627,7 @@ class MainWindow(QMainWindow):
         for _fps in PLAY_SPEEDS:
             self.speed_combo.addItem(f"{_fps} fps", _fps)
         self.speed_combo.setCurrentIndex(PLAY_SPEEDS.index(8))
-        self.speed_combo.setToolTip("Playback speed in frames per second. The preview "
-                                    "renders at roughly 25-30 fps at most on a 1024 px field.")
+        self.speed_combo.setToolTip("Playback speed in frames per second.")
         self.speed_combo.currentIndexChanged.connect(self._on_play_speed_changed)
         play_row.addWidget(self.speed_combo)
         self.loop_cb = QCheckBox("Loop")
@@ -4750,7 +4719,7 @@ class MainWindow(QMainWindow):
         sb_vlay.addLayout(sb_row1); sb_vlay.addLayout(sb_row2)
         export_layout.addWidget(self._build_example_set_group())
         export_layout.addWidget(self._build_strip_group())
-        export_layout.addWidget(sb_group)  # moved to Export tab
+        export_layout.addWidget(sb_group)
 
         # Timer group
         timer_group = QGroupBox("Timer")
@@ -4781,11 +4750,9 @@ class MainWindow(QMainWindow):
         self.timer_clock_combo.addItem("Real acquisition times", "real")
         self.timer_clock_combo.setEnabled(False)
         self.timer_clock_combo.setToolTip(
-            "Fixed interval: frame N shows N × interval — round numbers.\n"
-            "Real acquisition times: the timestamp the microscope recorded for\n"
-            "each frame (intervals slip when the scope is busy).\n\n"
-            "For appended files, Fixed interval still restarts each file at its\n"
-            "real start time, so the gap at the join is never hidden.")
+            "Fixed interval: frame N shows N × interval.\n"
+            "Real acquisition times: the time the microscope recorded for each frame.\n"
+            "Appended files keep the real gap at the join in both.")
         timer_row1.addWidget(self.timer_clock_combo)
         timer_row1.addWidget(QLabel("T0 frame:"))
         self.timer_t0_spin = QSpinBox()
@@ -4822,19 +4789,12 @@ class MainWindow(QMainWindow):
         timer_row2.addWidget(self.timer_decimals_spin)
         timer_row2.addStretch(1)
         timer_vlay.addLayout(timer_row1); timer_vlay.addLayout(timer_row2)
-        export_layout.addWidget(timer_group)  # moved to Export tab
+        export_layout.addWidget(timer_group)
         export_row.setContentsMargins(0, 0, 0, 0)
         self._frames_row = export_row   # holds _w_video in the wide layout
         self._w_frames = QWidget(); self._w_frames.setLayout(export_row)
 
-        # Crop Shape goes on Display tab; Channel Labels goes on Export tab.
-        # (The old ann2_row that wrapped them is no longer needed.)
-
-        # Crop constraint group
-        crop_con_group = QGroupBox("Crop Shape")
-        cc_layout = QHBoxLayout(crop_con_group)
-        cc_layout.setContentsMargins(8, 6, 8, 6)
-        cc_layout.setSpacing(6)
+        # Crop shape selector; _build_crop_bar() places it above the image.
         self.crop_constraint_combo = QComboBox()
         for _lbl, _val in [
             ("Free",         "free"),
@@ -4842,25 +4802,12 @@ class MainWindow(QMainWindow):
             ("Widescreen 16:9", "16:9"),
             ("Portrait 9:16",  "9:16"),
             ("Standard 4:3",   "4:3"),
-            ("Fixed pixels",   "pixels"),
+            ("Fixed size (W × H)", "pixels"),
         ]:
             self.crop_constraint_combo.addItem(_lbl, _val)
         self.crop_constraint_combo.setToolTip(
             "Constrain the crop rectangle to a fixed aspect ratio or exact pixel size."
         )
-        cc_layout.addWidget(self.crop_constraint_combo)
-        self.crop_px_w_spin = QSpinBox()
-        self.crop_px_w_spin.setRange(1, 99999); self.crop_px_w_spin.setValue(512)
-        self.crop_px_w_spin.setPrefix("W: "); self.crop_px_w_spin.setVisible(False)
-        cc_layout.addWidget(self.crop_px_w_spin)
-        self.crop_px_h_spin = QSpinBox()
-        self.crop_px_h_spin.setRange(1, 99999); self.crop_px_h_spin.setValue(512)
-        self.crop_px_h_spin.setPrefix("H: "); self.crop_px_h_spin.setVisible(False)
-        cc_layout.addWidget(self.crop_px_h_spin)
-        # The shape selector now lives in the crop bar above the image
-        # (see _build_crop_bar); this group is no longer shown.
-        crop_con_group.setVisible(False)
-        self._crop_con_group = crop_con_group   # keep alive: owns crop_px_*_spin
 
         # Channel labels group
         labels_group = QGroupBox("Channel Labels")
@@ -4903,11 +4850,10 @@ class MainWindow(QMainWindow):
         self.label_y_spin.setValue(8); self.label_y_spin.setSuffix(" px")
         self.label_y_spin.setMaximumWidth(68)
         lbl_layout.addWidget(self.label_y_spin)
-        export_layout.addWidget(labels_group)  # moved to Export tab
-        # (ann2_row is now empty since both groups were re-homed into tabs)
+        export_layout.addWidget(labels_group)
 
         # Video layout group: how the panels of the exported video are arranged.
-        layout_group = QGroupBox("Video Layout  (Process and Export)")
+        layout_group = QGroupBox("Video Layout")
         vl_layout = QHBoxLayout(layout_group)
         vl_layout.setContentsMargins(8, 6, 8, 6)
         vl_layout.setSpacing(6)
@@ -4916,12 +4862,9 @@ class MainWindow(QMainWindow):
         for _lbl, _val in VIDEO_LAYOUTS:
             self.video_layout_combo.addItem(_lbl, _val)
         self.video_layout_combo.setToolTip(
-            "2×2 grid: four places; an empty place, or the panel of a channel that is\n"
-            "unticked, is black.\n"
-            "Row / Column: only the panels that are shown, side by side or stacked, so\n"
-            "three panels leave no black square. Panels set to — and the panels of\n"
-            "unticked channels are left out.\n"
-            "'Preview export' shows the arrangement.")
+            "How the panels of the Process and Export video are placed.\n"
+            "2×2 grid: an empty place or an unticked channel is black.\n"
+            "Row, Column: only the panels shown; unticked channels are left out.")
         vl_layout.addWidget(self.video_layout_combo)
         vl_layout.addSpacing(6)
         vl_layout.addWidget(QLabel("Order:"))
@@ -4932,14 +4875,16 @@ class MainWindow(QMainWindow):
                 _cb.addItem(_lbl, _val)
             _cb.setCurrentIndex([k for _l, k in PANEL_CHOICES].index(_default))
             _cb.setToolTip(
-                "The panel in this place. In the 2×2 grid the places run top-left,\n"
-                "top-right, bottom-left, bottom-right; in a row or column, first to last.")
+                "The panel in this place (grid: top-left, top-right, bottom-left,\n"
+                "bottom-right).")
             vl_layout.addWidget(QLabel(f"{_i + 1}:"))
             vl_layout.addWidget(_cb)
             self.panel_combos.append(_cb)
+        vl_layout.addSpacing(10)
+        vl_layout.addWidget(self.sharp_text_cb)
         export_layout.addWidget(layout_group)
 
-        # Wire up new controls
+        # Connect the controls
         self.start_frame_spin.valueChanged.connect(self._on_frame_range_changed)
         self.end_frame_spin.valueChanged.connect(self._on_frame_range_changed)
         self.sb_visible_cb.toggled.connect(self._update_preview)
@@ -4959,8 +4904,6 @@ class MainWindow(QMainWindow):
         self.timer_y_spin.valueChanged.connect(self._update_preview)
         self.timer_decimals_spin.valueChanged.connect(self._update_preview)
         self.crop_constraint_combo.currentIndexChanged.connect(self._on_crop_constraint_changed)
-        self.crop_px_w_spin.valueChanged.connect(self._on_crop_constraint_changed)
-        self.crop_px_h_spin.valueChanged.connect(self._on_crop_constraint_changed)
         self.labels_cb.toggled.connect(self._update_preview)
         self.label_pos_combo.currentIndexChanged.connect(self._update_preview)
         self.label_x_spin.valueChanged.connect(self._update_preview)
@@ -4991,10 +4934,8 @@ class MainWindow(QMainWindow):
             self.merge_combo.addItem(_lbl, _val)
         self.merge_combo.setToolTip(
             "How GFP and mCherry combine in the merged panel.\n"
-            "Additive: overlap adds up and reads yellow (Nikon style).\n"
-            "mCherry over GFP: mCherry is painted on top and hides the GFP "
-            "beneath it.\nGFP over mCherry: the reverse.\n"
-            "Applies to the preview, MP4 export and timeline figures."
+            "Additive: overlap reads yellow.\n"
+            "mCherry over GFP, GFP over mCherry: the first hides the second."
         )
         self.merge_combo.currentIndexChanged.connect(self._update_preview)
         chan_row.addWidget(self.merge_combo)
@@ -5037,10 +4978,8 @@ class MainWindow(QMainWindow):
         for _lbl, _val in ROTATIONS:
             self.rotate_combo.addItem(_lbl, _val)
         self.rotate_combo.setToolTip(
-            "Rotate the whole image (all channels, all frames) before cropping.\n"
-            "The crop and background boxes turn with it, and every export —\n"
-            "videos, TIFF folders, strips, timeline — uses the rotated image.\n"
-            "The choice stays set for the next file you open.")
+            "Rotate the whole image before cropping. The boxes turn with it, every\n"
+            "export uses the rotated image, and the choice is kept for the next file.")
         tools_row.addWidget(self.rotate_combo)
         self.fit_btn = QPushButton("Fit")
         self.fit_btn.setToolTip("Zoom to fit the whole image (or double-click the image).")
@@ -5076,13 +5015,13 @@ class MainWindow(QMainWindow):
         lut_mode_row = QHBoxLayout()
         lut_mode_row.addWidget(QLabel("LUT mode:"))
         self.lut_mode_combo = QComboBox()
-        self.lut_mode_combo.addItem("Stack auto (one LUT for all frames)", LUT_STACK)
+        self.lut_mode_combo.addItem("Stack auto", LUT_STACK)
         self.lut_mode_combo.addItem("Smart per-frame auto", LUT_SMART)
-        self.lut_mode_combo.addItem("Manual per-frame (use Next)", LUT_MANUAL)
+        self.lut_mode_combo.addItem("Manual per-frame", LUT_MANUAL)
         self.lut_mode_combo.setToolTip(
-            "Stack auto: one LUT computed from the whole stack, applied to every frame.\n"
-            "Smart per-frame: each frame gets its own auto-computed LUT (handles photobleaching).\n"
-            "Manual per-frame: walk through the timelapse with the Next button, setting LUTs per frame."
+            "Stack auto: one display range per channel for all frames.\n"
+            "Smart per-frame auto: an automatic range for every frame (follows bleaching).\n"
+            "Manual per-frame: set the range frame by frame with Next Frame."
         )
         self.lut_mode_combo.currentIndexChanged.connect(self._on_lut_mode_changed)
         lut_mode_row.addWidget(self.lut_mode_combo)
@@ -5095,7 +5034,7 @@ class MainWindow(QMainWindow):
         self.next_frame_btn.clicked.connect(self._on_next_frame_clicked)
         lut_mode_row.addWidget(self.next_frame_btn)
         lut_mode_row.addStretch(1)
-        display_layout.addLayout(lut_mode_row)  # moved to Display tab
+        display_layout.addLayout(lut_mode_row)
 
         # LUT panels (Phase, GFP, mCherry) + optional reference thumbnail.
         lut_row = QHBoxLayout()
@@ -5126,7 +5065,7 @@ class MainWindow(QMainWindow):
         for w in (self.phase_lut_widget, self.gfp_lut_widget, self.mcherry_lut_widget):
             w.changed.connect(self._on_lut_widget_changed)
             lut_row.addWidget(w)
-        display_layout.addLayout(lut_row)  # moved to Display tab
+        display_layout.addLayout(lut_row)
         display_layout.addStretch(1)
         # The tab widget itself goes into the main layout after the preview.
 
@@ -5144,7 +5083,7 @@ class MainWindow(QMainWindow):
         settings = QSettings("MicroscopyTimelapse", "microscopy_timelapse")
         saved = settings.value("layout", None)
         if saved not in [v for _l, v in LAYOUTS]:
-            # First run: pick by screen size (a 13-16" MacBook is < 1000 pt tall).
+            # First run: pick by screen height.
             scr = QApplication.primaryScreen()
             saved = ("laptop" if scr is not None
                      and scr.availableGeometry().height() < 1000 else "wide")
@@ -5338,8 +5277,8 @@ class MainWindow(QMainWindow):
     def _on_append(self) -> None:
         """Load a continuation .nd2 and join it after the current last frame.
 
-        In memory only — NIS's .nd2 format is not something we can write. The
-        result behaves exactly like one long file for preview and every export.
+        In memory only: no .nd2 file is written. The result behaves like one
+        long file for the preview and every export.
         """
         d = self._data
         if d is None:
@@ -5420,8 +5359,7 @@ class MainWindow(QMainWindow):
                          f"between the two files (match {min(resps):.2f}"
                          f"{'' if reliable else ' — low, may be wrong'}). "
                          f"<b>Align</b> shifts the new file by whole pixels so the "
-                         f"cells don't jump at the join; the uncovered edge is black, "
-                         f"like the existing registration padding.")
+                         f"cells don't jump at the join; the uncovered edge is black.")
         else:
             lines.append("The field lines up at the join (no shift needed).")
 
@@ -5495,11 +5433,7 @@ class MainWindow(QMainWindow):
             f"{name}"
             f"{data.n_positions} pos × {data.n_frames} frames × {data.width}×{data.height} px, "
             f"{scale}{rot}.<br>"
-            f"Channels: phase=<b>{ph}</b>, gfp=<b>{gfp}</b>, mcherry=<b>{mch}</b>.<br>"
-            f"<span style='color:#888'>Background ROI / Crop region: drag on the image "
-            f"to draw a box, drag inside it to move, drag an edge to resize. View → Phase "
-            f"shows one channel large. Preview export shows the final look. Drag the "
-            f"histogram handles to tune contrast.</span>"
+            f"Channels: phase=<b>{ph}</b>, gfp=<b>{gfp}</b>, mcherry=<b>{mch}</b>."
         )
 
     # ---- drag-and-drop -------------------------------------------------------
@@ -5555,10 +5489,6 @@ class MainWindow(QMainWindow):
         stack if available.
         """
         return self._phase_pos, self._gfp_sub, self._mch_sub
-
-    def _channel_frame(self, ch: str, t: int) -> np.ndarray:
-        ph, gfp, mch = self._channel_stacks_for_lut()
-        return {"phase": ph, "gfp": gfp, "mcherry": mch}[ch][t]
 
     def _configure_lut_widgets(self, initial: bool,
                                keep: tuple = ("phase", "gfp", "mcherry")) -> None:
@@ -5901,24 +5831,30 @@ class MainWindow(QMainWindow):
 
     def _on_crop_constraint_changed(self, *_) -> None:
         val = self.crop_constraint_combo.currentData()
-        is_pixels = val == "pixels"
-        # Fixed size uses the crop bar's W/H fields; the old separate pixel
-        # boxes stay hidden.
-        self.crop_px_w_spin.setVisible(False)
-        self.crop_px_h_spin.setVisible(False)
-        aspect_map = {"1:1": (1, 1), "16:9": (16, 9), "9:16": (9, 16), "4:3": (4, 3)}
-        if val in aspect_map:
-            self.roi_view.set_crop_constraint(aspect=aspect_map[val])
+        # The shape applies to the crop box, which is drawn in Crop region
+        # mode; in the other modes a drag draws the background box or pans.
+        if self.roi_view._mode != MODE_CROP:
+            self.crop_mode_btn.click()
+        if val in CROP_ASPECTS:
+            self.roi_view.set_crop_constraint(aspect=CROP_ASPECTS[val])
             roi = self.roi_view.crop_roi()
-            if roi is not None:          # bring an existing box to the new shape
-                aw, ah = aspect_map[val]
+            if roi is not None and self._data is not None:
+                # Bring an existing box to the new shape, inside the image.
                 x, y, w, h = roi
-                self.roi_view.set_crop_roi((x, y, w, int(round(w * ah / aw))))
-        elif is_pixels:
+                fw, fh = fit_aspect(w, h, CROP_ASPECTS[val],
+                                    self._data.width, self._data.height)
+                self.roi_view.set_crop_roi((x, y, int(round(fw)), int(round(fh))))
+            hint = (f"Crop shape {self.crop_constraint_combo.currentText()}: "
+                    "drag on the image to draw the box.")
+        elif val == "pixels":         # the size typed in the crop bar's W and H
             self.roi_view.set_crop_constraint(
                 px_size=(self.crop_w_spin.value(), self.crop_h_spin.value()))
+            hint = ("Fixed size: type W and H above the image, then click the image "
+                    "to place the box.")
         else:
             self.roi_view.set_crop_constraint()
+            hint = "Crop shape free: drag on the image to draw the box."
+        self.statusBar().showMessage(hint)
 
     def _on_timer_toggled(self, checked: bool) -> None:
         fmt = self.timer_fmt_combo.currentData()
@@ -5981,15 +5917,6 @@ class MainWindow(QMainWindow):
                 base = out[a - 1] + iv
             out[a:a + n] = base + np.arange(n) * iv
         return out
-
-    def _frame_seconds(self) -> np.ndarray:
-        """Seconds of every frame relative to the T0 frame, as the timer shows."""
-        d = self._data
-        t0 = self.timer_t0_spin.value() - 1
-        times = self._timer_times()
-        if times is None:
-            return (np.arange(d.n_frames) - t0) * self.timer_interval_spin.value()
-        return times - times[t0]
 
     # ---- preview rendering -----------------------------------------------
 
@@ -6170,8 +6097,6 @@ class MainWindow(QMainWindow):
             r, c = {"phase": (0, 0), "gfp": (0, 1),
                     "mcherry": (1, 0), "composite": (1, 1)}[panel]
             grid = np.ascontiguousarray(grid[r * ph:(r + 1) * ph, c * pw:(c + 1) * pw])
-        # We use show_grid (full rebuild) when geometry might have changed
-        # (mode toggles or crop changes); otherwise update_grid is fast.
         self.roi_view.show_grid(grid, img_wh, (self._data.width, self._data.height),
                                 pixel_scale=scale)
 
@@ -6361,7 +6286,7 @@ class MainWindow(QMainWindow):
     )
 
     def _build_example_set_group(self) -> QGroupBox:
-        grp = QGroupBox("Example set  (toolbar: Export Example Set…)")
+        grp = QGroupBox("Example Set")
         v = QVBoxLayout(grp)
         v.setContentsMargins(8, 6, 8, 6); v.setSpacing(4)
         row = QHBoxLayout(); row.setSpacing(6)
@@ -6387,27 +6312,10 @@ class MainWindow(QMainWindow):
         row.addWidget(self.ex_scale_each_cb)
         row.addStretch(1)
         v.addLayout(row)
-        info = QLabel(
-            "Writes into the folder you choose:\n"
-            "  • Phase only / GFP only / mCherry only / Composite GFP + mCherry /\n"
-            "    Composite GFP+Phase  — one TIFF per frame, native pixels\n"
-            "  • the custom strip below, if 'Include in Example Set' is ticked\n"
-            "  • <name>.mp4 (all 4 panels) and GFP_<name>.mp4 (mCherry off)\n"
-            "    — H.264 CRF 0 4:4:4, no scale bar, timer or labels\n"
-            "  • SCALE_<name>_frameNNNN.tif — first frame with the scale bar, to trace\n"
-            "  • example_settings.json — every setting used\n"
-            "Video size: small crops look blurry because players smooth them when\n"
-            "enlarging. 'Auto' enlarges with sharp, blocky pixels (no smoothing) to at\n"
-            "least 720 px tall. TIFF frames are always native size.\n"
-            "Uses the current LUTs, crop, background ROI, Merge mode, export frame\n"
-            "range and the Scale Bar length/position below. Channel checkboxes are\n"
-            "ignored: the set always contains every channel.")
-        info.setWordWrap(True)
-        v.addWidget(info)
         return grp
 
     def _build_strip_group(self) -> QGroupBox:
-        grp = QGroupBox("Custom strip  (panels side by side, one TIFF per frame)")
+        grp = QGroupBox("Custom Strip")
         v = QVBoxLayout(grp)
         v.setContentsMargins(8, 6, 8, 6); v.setSpacing(4)
         row1 = QHBoxLayout(); row1.setSpacing(6)
@@ -6417,6 +6325,7 @@ class MainWindow(QMainWindow):
             for lbl, key in STRIP_CHOICES:
                 cb.addItem(lbl, key)
             cb.setCurrentIndex([k for _l, k in STRIP_CHOICES].index(default))
+            cb.setToolTip("A panel of the strip. 'Merge (no mCherry)' is phase + GFP only.")
             row1.addWidget(QLabel(f"{i + 1}:"))
             row1.addWidget(cb)
             self.strip_combos.append(cb)
@@ -6455,11 +6364,6 @@ class MainWindow(QMainWindow):
             row3.addWidget(wdg)
         row3.addStretch(1)
         v.addLayout(row3)
-        note = QLabel("'Merge (no mCherry)' is phase + GFP only — use it when the "
-                      "mCherry channel isn't part of the figure.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color: #888;")
-        v.addWidget(note)
         return grp
 
     def _strip_keys(self) -> list[str]:
@@ -6788,12 +6692,6 @@ class MainWindow(QMainWindow):
         self.crop_um_label.setStyleSheet("color: #888;")
         fl.addWidget(self.crop_um_label)
         fl.addSpacing(8)
-        # Move the shape selector here from the old Display-tab group.
-        self.crop_constraint_combo.parentWidget().layout().removeWidget(
-            self.crop_constraint_combo)
-        for i in range(self.crop_constraint_combo.count()):
-            if self.crop_constraint_combo.itemData(i) == "pixels":
-                self.crop_constraint_combo.setItemText(i, "Fixed size (W × H)")
         fl.addWidget(QLabel("Shape:"))
         fl.addWidget(self.crop_constraint_combo)
         self.zoom_crop_btn = QPushButton("Zoom to crop")
@@ -6837,13 +6735,13 @@ class MainWindow(QMainWindow):
         x, y = self.crop_x_spin.value(), self.crop_y_spin.value()
         w, h = self.crop_w_spin.value(), self.crop_h_spin.value()
         val = self.crop_constraint_combo.currentData()
-        aspect = {"1:1": (1, 1), "16:9": (16, 9), "9:16": (9, 16), "4:3": (4, 3)}.get(val)
+        aspect = CROP_ASPECTS.get(val)
         if aspect is not None:
-            aw, ah = aspect
-            if self.sender() is self.crop_h_spin:
-                w = int(round(h * aw / ah))
-            else:
-                h = int(round(w * ah / aw))
+            # The typed side sets the other; a box too large for the image
+            # is made smaller, in the same shape.
+            fw, fh = fit_aspect(w, h, aspect, self._data.width, self._data.height,
+                                "h" if self.sender() is self.crop_h_spin else "w")
+            w, h = max(1, int(round(fw))), max(1, int(round(fh)))
         if val == "pixels":
             self.roi_view.set_crop_constraint(px_size=(w, h))
         self.roi_view.set_crop_roi((x, y, w, h))
@@ -7048,11 +6946,9 @@ class MainWindow(QMainWindow):
         name = self.theme_combo.currentData()
         ThemeManager.instance().apply(name)
         theme = ThemeManager.instance().current()
-        # This can fire before LUT widgets / roi_view are built, because we
-        # connect the signal early in _build_ui to make the initial Y2K theme
-        # actually apply. Skip widget repainting in that case — the QSS is
-        # already on the app-wide style sheet, and the widgets will pick up
-        # the right ThemeColors when they're constructed.
+        # This can run before the LUT widgets and the image view exist (the
+        # first theme is applied while the window is being built); they take
+        # the theme's colours when they are created.
         for attr in ("phase_lut_widget", "gfp_lut_widget", "mcherry_lut_widget"):
             w = getattr(self, attr, None)
             if w is not None:
