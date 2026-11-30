@@ -4,7 +4,7 @@ A desktop app for Windows and macOS that reads Nikon `.nd2` timelapse files
 with phase, GFP and mCherry channels and exports videos, TIFF frames and figure
 panels, with adjustable display ranges, a scale bar and a timer.
 
-Current version: **1.1** (see [Versions](#versions)).
+Current version: **1.1.1** (see [Versions](#versions)).
 
 ## Requirements
 
@@ -28,11 +28,12 @@ pip install microscopy-timelapse-tool
 Then start the app, optionally with a file:
 
 ```bash
-microscopy-timelapse-tool [file.nd2]
+timelapse [file.nd2]
 ```
 
-If a command is not found, use `py -m pip install microscopy-timelapse-tool`
-and `py -m microscopy_timelapse` on Windows (`python3 -m …` on macOS).
+`microscopy-timelapse-tool` starts it too. If a command is not found, use
+`py -m pip install microscopy-timelapse-tool` and `py -m microscopy_timelapse`
+on Windows (`python3 -m …` on macOS).
 
 ### From a download
 
@@ -187,7 +188,7 @@ into every settings file the app saves (under `software`), so an export can be
 traced to the version that made it. The
 [changelog](https://github.com/billy-ngo/phase-fluor-microscopy-tool/blob/main/CHANGELOG.md)
 lists what changed in each version; each one is tagged in the repository
-(`v1.1`), listed under
+(for example `v1.1`), listed under
 [Releases](https://github.com/billy-ngo/phase-fluor-microscopy-tool/releases)
 and published on PyPI under the same number.
 
@@ -204,7 +205,7 @@ MIT; see [LICENSE](https://github.com/billy-ngo/phase-fluor-microscopy-tool/blob
 
 - **Windows: "Python was not found"** — install Python from python.org with
   *Add python.exe to PATH* ticked, then run `Setup.bat` again.
-- **`microscopy-timelapse-tool` is not recognised after `pip install`** —
+- **`timelapse` is not recognised after `pip install`** —
   Python's `Scripts` folder is not on PATH. Start the app with
   `py -m microscopy_timelapse` (Windows) or `python3 -m microscopy_timelapse`
   (macOS).

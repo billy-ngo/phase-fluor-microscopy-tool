@@ -13,7 +13,7 @@ from __future__ import annotations
 # The one place the version is set. It is shown in the window title, printed
 # by --version and written to every settings file. CHANGELOG.md lists what
 # changed in each version.
-__version__ = "1.1"
+__version__ = "1.1.1"
 APP_NAME = "Microscopy Timelapse Processor"
 
 import math

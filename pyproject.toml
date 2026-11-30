@@ -45,7 +45,8 @@ Changelog = "https://github.com/billy-ngo/phase-fluor-microscopy-tool/blob/main/
 
 # A window application: on Windows the command opens no console window.
 [project.gui-scripts]
-microscopy-timelapse-tool = "microscopy_timelapse:main"
+timelapse = "microscopy_timelapse:main"
+microscopy-timelapse-tool = "microscopy_timelapse:main"   # the name used by 1.1
 
 [tool.setuptools]
 py-modules = ["microscopy_timelapse"]

@@ -3,6 +3,12 @@
 Each version is tagged in the repository (`v1.0`, …) and listed under
 [Releases](https://github.com/billy-ngo/phase-fluor-microscopy-tool/releases).
 
+## 1.1.1 — 2026-11-30
+
+- After `pip install microscopy-timelapse-tool`, the app starts with the
+  command `timelapse`. `microscopy-timelapse-tool` still works. The app itself
+  is unchanged.
+
 ## 1.1 — 2026-11-30
 
 - **Install with pip:** `pip install microscopy-timelapse-tool`, then start

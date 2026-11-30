@@ -529,8 +529,9 @@ def test_packaging():
           "pyproject.toml and requirements.txt name the same packages")
     check("version" in project.get("dynamic", []) and "version" not in project,
           "the package version is read from microscopy_timelapse.__version__")
-    check(list(project["gui-scripts"].values()) == ["microscopy_timelapse:main"],
-          "the installed command starts main()")
+    commands = project["gui-scripts"]
+    check("timelapse" in commands and set(commands.values()) == {"microscopy_timelapse:main"},
+          f"the installed commands start main(): {sorted(commands)}")
 
 
 def test_version():
