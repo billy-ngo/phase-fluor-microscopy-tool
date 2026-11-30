@@ -4,7 +4,7 @@ A desktop app for Windows and macOS that reads Nikon `.nd2` timelapse files
 with phase, GFP and mCherry channels and exports videos, TIFF frames and figure
 panels, with adjustable display ranges, a scale bar and a timer.
 
-Current version: **1.1.1** (see [Versions](#versions)).
+Current version: **1.2** (see [Versions](#versions)).
 
 ## Requirements
 
@@ -191,6 +191,20 @@ lists what changed in each version; each one is tagged in the repository
 (for example `v1.1`), listed under
 [Releases](https://github.com/billy-ngo/phase-fluor-microscopy-tool/releases)
 and published on PyPI under the same number.
+
+### Updates
+
+Each time it starts, the app asks PyPI for the newest version number. If there
+is a newer one it asks whether to install it: installed with pip, a yes closes
+the app, updates it and starts it again; in a downloaded folder it opens the
+download page. Nothing is installed without a yes, the request carries no
+information about you or your data, and without a network nothing happens.
+
+- `timelapse --no-update` skips the check for that start; setting the
+  environment variable `MICROSCOPY_TIMELAPSE_NO_UPDATE` skips it always.
+- `timelapse --update` installs a newer version from the command line.
+- Close other open copies of the app before updating. What pip reported is in
+  `update.log`, next to `launch-log.txt`.
 
 ## Authors
 

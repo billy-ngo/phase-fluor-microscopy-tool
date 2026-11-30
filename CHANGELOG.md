@@ -3,6 +3,15 @@
 Each version is tagged in the repository (`v1.0`, …) and listed under
 [Releases](https://github.com/billy-ngo/phase-fluor-microscopy-tool/releases).
 
+## 1.2 — 2026-11-30
+
+- **Update check:** on start the app asks PyPI, in the background, whether a
+  newer version exists, and offers to install it. Installed with pip, a yes
+  closes the app, runs `pip install --upgrade` and starts it again; in a
+  downloaded folder it opens the download page. Nothing is installed without
+  a yes, and no network means no message. `--no-update` skips the check,
+  `--update` installs a newer version from the command line.
+
 ## 1.1.1 — 2026-11-30
 
 - After `pip install microscopy-timelapse-tool`, the app starts with the

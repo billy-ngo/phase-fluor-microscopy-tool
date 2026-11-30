@@ -7,13 +7,15 @@ preview of the exact frame that is exported. The .nd2 file is never modified.
 
 Run:    python microscopy_timelapse.py [file.nd2]
         python microscopy_timelapse.py --version
+        python microscopy_timelapse.py --update      install a newer version, if any
+        python microscopy_timelapse.py --no-update   do not look for one at start
 """
 from __future__ import annotations
 
 # The one place the version is set. It is shown in the window title, printed
 # by --version and written to every settings file. CHANGELOG.md lists what
 # changed in each version.
-__version__ = "1.1.1"
+__version__ = "1.2"
 APP_NAME = "Microscopy Timelapse Processor"
 
 import math
@@ -56,11 +58,12 @@ import nd2
 import numpy as np
 from PySide6.QtCore import (
     QEvent, QLocale, QObject, QPoint, QPointF, QRect, QRectF, QSettings, QSize, Qt, QTimer,
-    Signal,
+    QUrl, Signal,
 )
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QDesktopServices,
     QDoubleValidator,
     QImage,
     QPainter,
@@ -6980,13 +6983,316 @@ class MainWindow(QMainWindow):
 
 
 # ===========================================================================
+# Update check
+# ===========================================================================
+#
+# On every start the app asks PyPI, in the background, for the newest version
+# number. If it is newer than this one the user is asked whether to install
+# it; nothing is installed without a yes. The request carries no information
+# about the user or the data. --no-update, or the environment variable below
+# set to any value, skips the check.
+
+PYPI_PACKAGE = "microscopy-timelapse-tool"
+RELEASES_URL = "https://github.com/billy-ngo/phase-fluor-microscopy-tool/releases"
+NO_UPDATE_ENV = "MICROSCOPY_TIMELAPSE_NO_UPDATE"
+
+
+def version_tuple(version: str) -> tuple:
+    """ "1.2.3" as (1, 2, 3), for comparison; "1.2.0" and "1.2" are equal. A
+    version that is not plain numbers (a pre-release, say) sorts below every
+    other."""
+    try:
+        parts = [int(part) for part in str(version).strip().split(".")]
+    except ValueError:
+        return ()
+    while parts and parts[-1] == 0:
+        parts.pop()
+    return tuple(parts)
+
+
+def latest_pypi_version(timeout: float = 3.0) -> Optional[str]:
+    """The newest version on PyPI, or None when PyPI cannot be reached."""
+    try:
+        import json
+        import urllib.request
+        url = f"https://pypi.org/pypi/{PYPI_PACKAGE}/json"
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            return str(json.loads(resp.read())["info"]["version"])
+    except Exception:
+        return None
+
+
+def installed_with_pip() -> bool:
+    """True when this file is the copy pip installed, which pip can replace;
+    False in a downloaded folder, where the update is a new download."""
+    try:
+        from importlib import metadata
+        dist = metadata.distribution(PYPI_PACKAGE)
+        # An installer leaves its name with what it installs; the metadata a
+        # build leaves in a source folder has none.
+        if dist.read_text("INSTALLER") is None:
+            return False
+        copy = dist.locate_file(Path(__file__).name)
+        return Path(copy).resolve() == Path(__file__).resolve()
+    except Exception:
+        return False
+
+
+# The commands pip installs for the app. On Windows each is an .exe that is
+# in use, and cannot be replaced, for as long as an app started from it runs.
+LAUNCHERS = ("timelapse", "microscopy-timelapse-tool")
+
+
+def launcher_files() -> list[Path]:
+    """The launcher files pip installed for this Python, where they exist."""
+    import sysconfig
+    folders = {sysconfig.get_path("scripts")}
+    try:
+        folders.add(sysconfig.get_path("scripts", f"{os.name}_user"))
+    except KeyError:
+        pass
+    ext = ".exe" if sys.platform == "win32" else ""
+    return [Path(folder) / (name + ext) for folder in sorted(f for f in folders if f)
+            for name in LAUNCHERS if (Path(folder) / (name + ext)).is_file()]
+
+
+def launchers_in_use() -> bool:
+    """True on Windows while a copy of the app started from its command runs."""
+    if sys.platform != "win32":
+        return False
+    for f in launcher_files():
+        try:
+            with open(f, "r+b"):
+                pass
+        except OSError:
+            return True
+    return False
+
+
+def console_python() -> str:
+    """The Python to run pip with. Started from its command on Windows the app
+    runs under pythonw.exe, and a pip run by pythonw.exe writes launchers that
+    point to a "pythonww.exe", which does not exist."""
+    exe = Path(sys.executable)
+    if sys.platform == "win32" and exe.name.lower() == "pythonw.exe":
+        console = exe.with_name("python.exe")
+        if console.is_file():
+            return str(console)
+    return sys.executable
+
+
+def update_log_path() -> Path:
+    """What pip said during the last update, next to the launch log."""
+    return launch_log_path().with_name("update.log")
+
+
+def upgrade_with_pip() -> tuple[bool, str]:
+    """Run "pip install --upgrade" for this package with the Python that runs
+    the app. Returns (succeeded, pip's last lines). Only safe while no copy of
+    the app is running from its command (see launchers_in_use)."""
+    import subprocess
+    quiet = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    tail = ""
+    # A second try into the user's own folder, for a Python whose main folder
+    # may not be written to.
+    for extra in ([], ["--user"]):
+        cmd = [console_python(), "-m", "pip", "install", "--upgrade",
+               "--disable-pip-version-check", *extra, PYPI_PACKAGE]
+        try:
+            done = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL, text=True, timeout=900, **quiet)
+            tail = "\n".join((done.stdout or "").strip().splitlines()[-6:])
+            if done.returncode == 0:
+                return True, tail
+        except Exception as exc:
+            tail = str(exc)
+    return False, tail
+
+
+# The update is installed by a second Python that waits until the app has
+# closed, because pip cannot replace files that are in use: on Windows a try
+# while the app runs fails half-way and leaves it uninstalled. The script uses
+# the standard library only, so that it holds none of the app's files itself.
+# Arguments: the app's process id, the package, the log file, "1" to start the
+# app again, the launcher files (joined by os.pathsep), then the app's own
+# arguments.
+_UPDATE_HELPER = r'''
+import os, subprocess, sys, time
+pid, package, log_path, relaunch = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+launchers = [f for f in sys.argv[5].split(os.pathsep) if f]
+app_args = sys.argv[6:]
+win = sys.platform == "win32"
+quiet = {"creationflags": 0x08000000} if win else {}      # no console window
+
+
+def running(p):
+    if win:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.OpenProcess(0x00100000, False, p)           # SYNCHRONIZE
+        if not h:
+            return False
+        try:
+            return k.WaitForSingleObject(h, 0) == 0x102   # WAIT_TIMEOUT: not ended
+        finally:
+            k.CloseHandle(h)
+    try:
+        os.kill(p, 0)
+        return True
+    except OSError:
+        return False
+
+
+def in_use(files):
+    if not win:
+        return False
+    for f in files:
+        try:
+            with open(f, "r+b"):
+                pass
+        except OSError:
+            return True
+    return False
+
+
+def log(text):
+    try:
+        os.makedirs(os.path.dirname(log_path), exist_ok=True)
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(time.strftime("%Y-%m-%d %H:%M:%S ") + text.rstrip() + "\n")
+    except OSError:
+        pass
+
+
+end = time.time() + 120
+while running(pid) and time.time() < end:
+    time.sleep(0.2)
+end = time.time() + 30
+while in_use(launchers) and time.time() < end:
+    time.sleep(0.5)
+
+ok = False
+if running(pid) or in_use(launchers):
+    log("Not updated: the app, or another copy of it, is still running.")
+else:
+    for extra in ([], ["--user"]):
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade",
+               "--disable-pip-version-check", *extra, package]
+        log("pip " + " ".join(cmd[3:]))
+        try:
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               stdin=subprocess.DEVNULL, text=True, timeout=900, **quiet)
+            for line in (r.stdout or "").strip().splitlines()[-8:]:
+                log("  " + line)
+            ok = r.returncode == 0
+        except Exception as exc:
+            log("  " + str(exc))
+        if ok:
+            break
+    log("Updated." if ok else "The update was not installed.")
+if relaunch:
+    gui = sys.executable                      # the windowed Python, where there is one
+    if win and os.path.isfile(os.path.join(os.path.dirname(gui), "pythonw.exe")):
+        gui = os.path.join(os.path.dirname(gui), "pythonw.exe")
+    subprocess.Popen([gui, "-m", "microscopy_timelapse", "--no-update",
+                      "--updated" if ok else "--update-failed", *app_args], **quiet)
+'''
+
+
+def start_update_helper(app_args=(), relaunch: bool = True, pid: Optional[int] = None) -> None:
+    """Start the process that installs the update once this one has closed
+    (see _UPDATE_HELPER), and return at once."""
+    import subprocess
+    if sys.platform == "win32":
+        detach = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+    else:
+        detach = {"start_new_session": True}
+    subprocess.Popen(
+        [console_python(), "-c", _UPDATE_HELPER, str(os.getpid() if pid is None else pid),
+         PYPI_PACKAGE, str(update_log_path()), "1" if relaunch else "0",
+         os.pathsep.join(str(f) for f in launcher_files()), *app_args],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        close_fds=True, cwd=str(Path.home()), **detach)
+
+
+class UpdateChecker(QObject):
+    """Looks for a newer version without holding up the window, then offers it."""
+
+    found = Signal(str)     # the newer version; delivered on the window's thread
+
+    def __init__(self, window: "MainWindow", app_args: Optional[list] = None):
+        super().__init__(window)
+        self._window = window
+        self._app_args = list(app_args or [])     # passed on when the app restarts
+        self.found.connect(self._offer)
+
+    def start(self) -> None:
+        import threading
+        threading.Thread(target=self._check, daemon=True).start()
+
+    def _check(self) -> None:
+        latest = latest_pypi_version()
+        if latest is not None and version_tuple(latest) > version_tuple(__version__):
+            self.found.emit(latest)
+
+    def _offer(self, latest: str) -> None:
+        w = self._window
+        yes, no = QMessageBox.StandardButton.Yes, QMessageBox.StandardButton.No
+        if not installed_with_pip():
+            # A downloaded folder: pip has nothing to replace here.
+            if QMessageBox.question(
+                    w, "Update available",
+                    f"Version {latest} is available (this is {__version__}).\n\n"
+                    "Open the download page?", yes | no) == yes:
+                QDesktopServices.openUrl(QUrl(RELEASES_URL))
+            return
+        if QMessageBox.question(
+                w, "Update available",
+                f"Version {latest} is available (this is {__version__}).\n\n"
+                "Install it now? The app closes, updates and starts again.",
+                yes | no) != yes:
+            return
+        start_update_helper(self._app_args)
+        QApplication.quit()
+
+
+def update_from_command_line() -> int:
+    """--update: look for a newer version and install it, without the window."""
+    latest = latest_pypi_version(timeout=10.0)
+    if latest is None:
+        print("PyPI could not be reached.")
+        return 1
+    if version_tuple(latest) <= version_tuple(__version__):
+        print(f"{APP_NAME} {__version__} is the newest version.")
+        return 0
+    if not installed_with_pip():
+        print(f"Version {latest} is available (this is {__version__}): {RELEASES_URL}")
+        return 0
+    if launchers_in_use():
+        # Started from the app's own command, or the app is open: install
+        # once that has ended.
+        start_update_helper(relaunch=False)
+        print(f"Version {latest} will be installed as soon as the app has closed. "
+              f"Details: {update_log_path()}")
+        return 0
+    print(f"Updating {__version__} -> {latest} ...")
+    done, tail = upgrade_with_pip()
+    print(tail)
+    print(f"Updated to {latest}." if done else "The update was not installed.")
+    return 0 if done else 1
+
+
+# ===========================================================================
 # Entry point
 # ===========================================================================
 
 def main() -> int:
-    if "--version" in sys.argv[1:]:
+    args = sys.argv[1:]
+    if "--version" in args:
         print(f"{APP_NAME} {__version__}")
         return 0
+    if "--update" in args:
+        return update_from_command_line()
     app = QApplication(sys.argv)
     app.setApplicationVersion(__version__)
     app.setStyle("Fusion")  # required for full QSS support on all platforms
@@ -7000,8 +7306,21 @@ def main() -> int:
     #     python microscopy_timelapse.py FILE.nd2
     # After win.show(), and through a zero-length timer, so that the empty
     # window is painted before the file starts loading.
-    if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
-        QTimer.singleShot(0, lambda: win._load_file(sys.argv[1]))
+    files = [a for a in args if not a.startswith("--") and Path(a).is_file()]
+    if files:
+        QTimer.singleShot(0, lambda: win._load_file(files[0]))
+
+    if "--updated" in args:           # started again by the update helper
+        win.statusBar().showMessage(f"Updated to version {__version__}.")
+    elif "--update-failed" in args:
+        QTimer.singleShot(0, lambda: QMessageBox.critical(
+            win, "Update failed",
+            "The update could not be installed. To install it yourself, close the "
+            f"app and run:\n\npip install --upgrade {PYPI_PACKAGE}\n\n"
+            f"Details: {update_log_path()}"))
+    elif "--no-update" not in args and not os.environ.get(NO_UPDATE_ENV):
+        win._update_checker = UpdateChecker(win, app_args=files[:1])
+        win._update_checker.start()
 
     return app.exec()
 

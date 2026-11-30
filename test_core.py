@@ -534,6 +534,54 @@ def test_packaging():
           f"the installed commands start main(): {sorted(commands)}")
 
 
+def test_update_check():
+    """The parts of the update check that need neither a window nor PyPI."""
+    v = mt.version_tuple
+    check(v("1.2") > v("1.1.1") > v("1.1") > v("1.0"), "newer versions compare higher")
+    check(v("1.10") > v("1.9") and v("2.0") > v("1.99.9"), "numbers, not text, are compared")
+    check(v("1.2.0") == v("1.2") and not v("1.2") > v("1.2.0"), "1.2.0 and 1.2 are the same version")
+    check(v("1.3rc1") == () and not v("1.3rc1") > v(mt.__version__),
+          "a pre-release is never offered as an update")
+    check(mt.installed_with_pip() is False,
+          "a copy that pip did not install is not updated with pip")
+    pip_python = Path(mt.console_python())
+    check(pip_python.is_file() and pip_python.name.lower() != "pythonw.exe",
+          f"pip is run with python, never with pythonw: {pip_python.name}")
+    compile(mt._UPDATE_HELPER, "update helper", "exec")
+    check("import microscopy_timelapse" not in mt._UPDATE_HELPER and "PySide6" not in mt._UPDATE_HELPER,
+          "the update helper is valid Python and loads none of the app")
+
+    import io
+    import json
+    import urllib.request
+    real = urllib.request.urlopen
+    asked = []
+
+    class Reply(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake(url, timeout=None):
+        asked.append((url, timeout))
+        return Reply(json.dumps({"info": {"version": "9.9"}}).encode())
+
+    def offline(url, timeout=None):
+        raise OSError("no network")
+
+    try:
+        urllib.request.urlopen = fake
+        check(mt.latest_pypi_version() == "9.9", "the newest version is read from PyPI's reply")
+        check(asked == [(f"https://pypi.org/pypi/{mt.PYPI_PACKAGE}/json", 3.0)],
+              f"one request, to PyPI's page for this package, with a 3 s limit: {asked}")
+        urllib.request.urlopen = offline
+        check(mt.latest_pypi_version() is None, "no network gives no answer, not an error")
+    finally:
+        urllib.request.urlopen = real
+
+
 def test_version():
     import re
     check(re.fullmatch(r"\d+\.\d+(\.\d+)?", mt.__version__) is not None,
