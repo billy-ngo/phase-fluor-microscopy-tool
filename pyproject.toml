@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "phase-fluor-microscopy-tool"
+name = "microscopy-timelapse-tool"
 dynamic = ["version"]
 description = "Desktop app that turns Nikon .nd2 phase and fluorescence timelapses into videos, TIFF frames and figure panels"
 readme = "README.md"
@@ -45,7 +45,7 @@ Changelog = "https://github.com/billy-ngo/phase-fluor-microscopy-tool/blob/main/
 
 # A window application: on Windows the command opens no console window.
 [project.gui-scripts]
-phase-fluor-microscopy-tool = "microscopy_timelapse:main"
+microscopy-timelapse-tool = "microscopy_timelapse:main"
 
 [tool.setuptools]
 py-modules = ["microscopy_timelapse"]

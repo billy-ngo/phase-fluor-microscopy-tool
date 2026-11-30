@@ -23,20 +23,20 @@ first installer screen; on macOS install it from
 ### With pip
 
 ```bash
-pip install phase-fluor-microscopy-tool
+pip install microscopy-timelapse-tool
 ```
 
 Then start the app with:
 
 ```bash
-phase-fluor-microscopy-tool
+microscopy-timelapse-tool
 ```
 
-A file can be given after the command: `phase-fluor-microscopy-tool file.nd2`.
-On Windows, if `pip` is not found, use `py -m pip install phase-fluor-microscopy-tool`;
+A file can be given after the command: `microscopy-timelapse-tool file.nd2`.
+On Windows, if `pip` is not found, use `py -m pip install microscopy-timelapse-tool`;
 if the command is not found afterwards, start the app with
 `py -m microscopy_timelapse` (`python3 -m microscopy_timelapse` on macOS).
-To update: `pip install --upgrade phase-fluor-microscopy-tool`.
+To update: `pip install --upgrade microscopy-timelapse-tool`.
 
 ### From a download
 
@@ -219,7 +219,7 @@ MIT; see [LICENSE](https://github.com/billy-ngo/phase-fluor-microscopy-tool/blob
 
 - **Windows: "Python was not found"** — install Python from python.org with
   *Add python.exe to PATH* ticked, then run `Setup.bat` again.
-- **`phase-fluor-microscopy-tool` is not recognised after `pip install`** —
+- **`microscopy-timelapse-tool` is not recognised after `pip install`** —
   Python's `Scripts` folder is not on PATH. Start the app with
   `py -m microscopy_timelapse` (Windows) or `python3 -m microscopy_timelapse`
   (macOS).
